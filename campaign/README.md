@@ -5,25 +5,24 @@ code** to instruction skips and bit flips. Nothing here is part of the
 published crate (the root `Cargo.toml` `include` list leaves this
 directory out) and nothing here is built by the root crate's `cargo test`.
 
-* `firmware/` — bare-metal RV32IMC victim images (`no_std`, `no_main`):
-  * `pin_unprotected`: a textbook PIN check (plain counter, plain `bool`,
-    early-exit compare, one branch before the unlock);
-  * `pin_protected`: the same check written with the public API of the
-    crate (`StepCounter`, `SecU32`, `ct::eq`, `gs_if!`, `assert_true` /
-    `assert_false`, `FlowSig`, `CallStack` with an armed token);
-  * `gsif_only`: `gs_if!` alone on a compare of two plain integers, to
-    measure that one primitive in isolation;
-  * `selftest`: an integer workload used to validate the simulator.
+* `firmware/` — bare-metal RV32IMC victim images (`no_std`, `no_main`),
+  one per file in `src/bin/`, plus `selftest`, an integer workload used
+  to validate the simulator. See [Scenarios](#scenarios).
 * `runner/` — host program, no dependencies: a minimal ELF32 loader, an
-  RV32IMC interpreter with fault hooks, the fault models and the report.
-* `baseline.txt` — the single-fault successes known today (see
-  [The gate](#the-gate)).
+  RV32IMC interpreter with fault hooks, the scenarios with a native model
+  of each one, the fault models and the report.
+* `baseline.txt` — the single-fault successes known today, per image and
+  build configuration (see [The gate](#the-gate)).
 
-The two PIN programs follow `demos/pin_unprotected.c` and
+The PIN programs follow `demos/pin_unprotected.c` and
 `demos/pin_protected.c` of the original GlitchShield (ZKNox, Apache-2.0).
 The campaign itself is different from upstream's `demos/campaign.c`, which
 skips whole C statements through a macro: here the unmodified release
 binary is executed and the faults hit individual instructions.
+
+**Read the numbers for what they are**: simulated faults, five chosen
+fault models, one instruction set (RV32IMC), one compiler version
+(rustc 1.100.0), a handful of small programs. See [Limits](#limits).
 
 ## Running it
 
@@ -32,54 +31,138 @@ Needs the `riscv32imc-unknown-none-elf` target
 firmware itself, once per build configuration.
 
 ```sh
-# CI: about two seconds on 8 cores, fails only on a regression
+# CI: about 15 s on 8 cores, fails only on a regression
 cargo run --release --manifest-path campaign/runner/Cargo.toml -- \
     --quick --baseline campaign/baseline.txt
 
-# strict: exit status 1 as long as ANY single fault unlocks the device
+# strict: exit status 1 as long as ANY single fault succeeds on a gated image
 cargo run --release --manifest-path campaign/runner/Cargo.toml -- --quick
 
-# full: 8 build configurations, exhaustive register flips (about 20 s)
+# full: 8 build configurations, larger samples (about 6 minutes)
 cargo run --release --manifest-path campaign/runner/Cargo.toml -- \
     --baseline campaign/baseline.txt
+
+# one scenario, one configuration, while working on it
+cargo run --release --manifest-path campaign/runner/Cargo.toml -- \
+    --only fsm --configs s
 
 # simulator unit tests + the quick campaign as an integration test
 cargo test --manifest-path campaign/runner/Cargo.toml
 ```
 
-`--help` lists the options (`--configs 3,s,z+lto`, `--threads`,
+`--help` lists the options (`--configs 3,s,z+lto`, `--only`, `--threads`,
 `--reg-samples`, `--pair-samples`, `--list`, `--seed`, ...). Quick mode
-runs opt-levels `3` and `s` and samples the two large models; full mode
-runs `0 1 2 3 s z 3+lto s+lto`. The campaign is deterministic.
+runs opt-levels `3` and `s`; full mode runs `0 1 2 3 s z 3+lto s+lto`.
+Both attack every input of every scenario, and both run the single-fault
+models exhaustively: for the configurations they share, the gate sees the
+same numbers. They differ in the trial budget of the two large models (d
+and e). The campaign is deterministic.
 
-Exit status: `0` pass, `1` gate failed, `2` usage, build or simulator
-self-test error.
+Exit status: `0` pass, `1` gate failed, `2` usage, build, simulator
+self-test or scenario self-check error.
 
 ## The simulated device
 
 | Region | Address | |
 |---|---|---|
-| flash | `0x2000_0000`, 64 KiB | code and constants; writes trap |
+| flash | `0x2000_0000`, 64 KiB | code and constants; writes trap; unused flash reads as zero |
 | RAM | `0x8000_0000`, 8 KiB | data, bss, stack |
-| PIN input | `0x1000_0000..3` | the PIN typed by the user, read-only |
-| unlock | `0x1000_0A50` | writing `0x3CA596C3` is the protected action |
-| status | `0x1000_05A4` | "wrong PIN, still locked" report |
+| input | `0x1000_0000..7` | what the attacker sends (the PIN is bytes 0..3), read-only |
+| action | `0x1000_0A50` | writing an action word is an action of the device: `0x3CA596C3` unlocks, six other words stand for "session opened", "secret exported", "RESET handler ran", ... Any other word is a bus error |
+| status | `0x1000_05A4` | "wrong PIN, still locked" / "request refused" report |
 | detect | `0x1000_0C38` | written by the glitch handler (reason code) |
+| try counter | `0x1000_06F4`, `+4` | persistent counter: a value word and its complement, read/write, starts at 3 |
+| result | `0x1000_0AAC` | words published by the firmware (derived key, selected key) |
+| key slot | `0x1000_0948..F` | eight secret bytes to wipe, read/write |
+| buffer | `0x1800_3C00`, 256 bytes | write-only; only the 16 bytes at `+0x40` are the buffer, the rest is what an out-of-range write hits |
 
-The register addresses and magic values are far apart in Hamming distance,
-so the reporting channel itself cannot be turned into an unlock by one
-fault. The firmware's glitch handler writes the reason to the detect
-register and never returns.
+The register addresses are far apart, and the action words and the
+"locked" word are pairwise at Hamming distance 12 or more (checked by a
+unit test), so the reporting channel itself cannot be turned into a
+forbidden action by one fault. The firmware's glitch handler writes the
+reason to the detect register and never returns.
 
-A **wrong PIN** is entered in every trial. Each trial ends as:
+## Scenarios
+
+Each scenario is a family of images that take the same inputs: an
+**unprotected** twin written the textbook way, and a **protected** image
+written with the public API the way its documentation shows. The attacker
+sends inputs that must be refused and wins when the listed goal is
+reached anyway.
+
+| Scenario | Images | Attacker's inputs | Attack success | Library API in the protected image |
+|---|---|---|---|---|
+| PIN check | `pin_unprotected`, `pin_protected_basic`, `pin_protected`, `gsif_only` | five wrong PINs: last byte differs, first byte differs, one bit differs, all bytes differ (the complement), all zero | the device unlocks | `StepCounter`, `SecU32`, `ct::eq` / `ct::eq_distinct`, `gs_if!`, `assert_true` / `assert_false`, `FlowSig`, `CallStack` + armed token, `GsBool::seal` / `unseal` |
+| retry counter | `retry_unprotected`, `retry_protected` | the same five wrong PINs | the device unlocks, **or** it says "wrong PIN" while the stored counter is intact and was not decremented (a free guess) | `SecU32Dual`, `SecU32` (`dec`, `lt`, `eq_plain`), `ct::eq_u32`, `ct::eq_distinct`, `gs_if!`, `CallStack`, `FlowSig`, `unseal` |
+| state machine and command dispatch | `fsm_unprotected`, `fsm_protected` | two commands per run: LOGIN with a wrong PIN then EXPORT; EXPORT without a session then PING; PING, PING | a session opens or the secret is exported without the PIN (illegal transition), **or** the RESET handler runs although RESET was not sent (wrong handler) | `gs_enum!`, `SecState` (`transition`, `is`, `expect`, `verify`), `SecSwitch`, `ct::eq_distinct`, `gs_if!`, `unseal` |
+| bounds check | `bounds_unprotected`, `bounds_protected` | "write `len` bytes of `0x5A` at `offset`": one byte past the end, straddling the end, length 255, far past the end, a negative offset | a byte `0x5A` is written outside the 16-byte window | `SecUsize::in_range`, `range_check`, `gs_if!` |
+| loop integrity | `loop_unprotected`, `loop_protected` | two passwords | a key stretched with **fewer** than 12 rounds is published, **or** "wiped" is signalled while the key slot still holds a secret byte | `counted`, `StepCounter`, `CallStack` + `assert_ran`, `SecU32::is_zero` |
+| constant-time selection | `select_unprotected`, `select_protected` | three wrong tokens: last byte differs, one bit differs, all zero | a word of the real key or of the new session key is published (the wrong branch's data was selected) | `ct::eq_u32`, `ct::select_bytes`, `ct::cond_copy` |
+
+Three images are not twins:
+
+* `pin_protected_basic` is **the library alone**: the PIN check written
+  with the basic, obvious API only, the way a first-time user following
+  the README's quick start would (`ct::eq`, `gs_if!` on the `GsBool`,
+  `assert_true`, the shared `unlock()` helper with its hard-coded command
+  word). `pin_protected` adds the two usage patterns that the library
+  documents for this (`ct::eq_distinct`, and the command sealed under the
+  decision with `GsBool::seal` / `unseal`). The difference between their
+  lines is what those patterns buy. Both are gated.
+* `gsif_only` is `gs_if!` alone on a compare of two plain integers, to
+  measure that one primitive in isolation. Reported, not gated.
+* In `fsm_protected`, `RESET` is deliberately guarded by `SecSwitch`
+  alone, used exactly as its documentation shows (`case` in the arm,
+  `end` after the `match`), so that the scenario measures it.
+
+### What a run does with a scenario
+
+1. **Self-check.** Every image is run without any fault on every
+   attacker input and on a few honest ones (the right PIN, an in-range
+   write, legitimate command sequences). What the device did (actions,
+   "locked" report, published words, stored counter, key slot) must be
+   exactly what the scenario's native model in `runner/src/scenario.rs`
+   says. This is what shows that the protected action is reachable and
+   that the attacker's inputs are refused, with no detection.
+2. **Attack.** Each fault model is run on each input.
+3. **Count.** A fault is identified by *when* it strikes (instructions
+   since reset) and *what* it does. The same fault succeeding on several
+   inputs is **one** successful fault; a fault succeeding on **any** input
+   counts. The tables give these distinct faults. (A sampled model draws
+   the same faults for every input of the same run length.)
+
+Each trial ends as:
 
 | Outcome | Meaning |
 |---|---|
-| ATTACK SUCCESS | the unlock register was written — even if a check fires afterwards, the damage is done |
+| ATTACK SUCCESS | the goal of the scenario was reached — even if a check fires afterwards, the damage is done |
 | detected | the glitch handler ran |
-| no effect | normal end of the run, still locked |
+| no effect | normal end of the run, the request was refused |
 | crash | the core trapped (illegal instruction, bus error, `ebreak`) |
 | timeout | no end within twice the normal run length (hang, or the containment loop of `glitch_trigger` when the handler registration itself was faulted) |
+
+The "free guess" goal is scored on the state the device is left in,
+however the run ends: a detection or a crash that comes after the verdict
+does not put the try back.
+
+### Adding a scenario
+
+1. Write the images in `firmware/src/bin/` (an unprotected twin and a
+   protected one), declare them in `firmware/Cargo.toml`. Use the helpers
+   of `firmware/src/lib.rs` for the device; if the attacker's goal needs a
+   new observable effect, add the register to `firmware/src/abi.rs` and
+   to `Machine::load` / `store_device` in `runner/src/cpu.rs`, with a
+   `Goal` variant and a unit test in `runner/src/tests.rs`.
+2. Add a `Scenario` to `SCENARIOS` in `runner/src/scenario.rs`: the
+   images and their roles, the attacker's inputs, a few honest inputs,
+   `expect` (the native model: what a fault-free run does for an input)
+   and `policy` (what counts as a success for an input: forbidden action
+   words, forbidden result words, ...).
+3. Run it (`--only <name>`). The self-check fails until model and images
+   agree. If no single fault succeeds on the unprotected twin, the runner
+   says so: the scenario then proves nothing.
+4. Read the listed faults before believing a zero or a non-zero. Record
+   the result with a full run and `--write-baseline campaign/baseline.txt`.
 
 ## Fault models
 
@@ -91,64 +174,286 @@ the run), over the whole run from the reset vector.
 | a | one instruction skipped | every executed instruction |
 | b | two consecutive instructions skipped | every position |
 | c | one bit flipped in one fetched instruction word (transient; the decoder sees the corrupted word, including a changed length) | every bit of every executed instruction |
-| d | one bit flipped in one register before one instruction | every bit of `x1..x31` at every step (sampled in quick mode) |
+| d | one bit flipped in one register before one instruction | every bit of `x1..x31` at every step if that fits the budget, else sampled |
 | e | double glitch: one instruction skipped at each of two non-adjacent points | every pair if it fits the budget, else sampled |
+
+The budget of d and e is per image and input: 1 000 000 trials in a full
+run, 150 000 in quick mode (`--reg-samples`, `--pair-samples`; `0` means
+exhaustive).
 
 For the two-fault models the report separates the trials that need both
 faults from those that merely contain an instruction whose skip already
 succeeds alone.
 
-For each successful fault on the hardened images the report gives the
-address, the raw word, the instruction, `function+offset` from the ELF
-symbol table and, if `llvm-addr2line` or `llvm-symbolizer` is installed,
-the source line with its inlining chain.
+For each successful fault on a protected image the report gives the
+goal reached, the inputs it works on, the address, the raw word, the
+instruction, `function+offset` from the ELF symbol table and, if
+`llvm-addr2line` or `llvm-symbolizer` is installed, the source line with
+its inlining chain; then a summary of the single faults per function.
 
 ## The gate
 
-The gate looks at the **single-fault** models (a and c) on
-`pin_protected`.
+The gate looks at the **single-fault** models (a and c) on every
+protected image, separately.
 
-* Without `--baseline`, any success fails the run. That is the goal, and
-  it is **not met today**.
-* With `--baseline campaign/baseline.txt`, a build configuration fails
-  only when it has more successes than recorded. This is what CI should
-  run until the library is fixed. Lower the numbers as fixes land
-  (`--write-baseline campaign/baseline.txt` records the current ones; the
-  runner says so when a configuration got better).
+* Without `--baseline`, any success fails the run. That is the goal.
+  Today only `bounds_protected` meets it in every configuration; see the
+  first table of the results for the others.
+* With `--baseline campaign/baseline.txt`, an image fails in a build
+  configuration only when it has more successes than its line
+  (`<image> <configuration> = <count>`, a missing line means 0). This is
+  what CI runs. Lower the numbers as fixes land: a full run with
+  `--write-baseline campaign/baseline.txt` records the current ones, and
+  the runner says so when a line got better.
 
 The numbers depend on the generated code, hence on the compiler version
 (recorded in the baseline; the runner prints a note when it differs).
 
-## Results (rustc 1.100.0, 2026-12)
+## Results (rustc 1.100.0, 2026-12, full run)
 
-Successful attacks / trials, exhaustive unless marked `*`:
+Distinct successful faults; `*` marks a sampled campaign.
 
-| Model | unprotected, `-O3` | protected, `-O3` | unprotected, `-Os` | protected, `-Os` |
-|---|---|---|---|---|
-| a skip 1 | 4 / 45 (8.9%) | **0** / 1915 | 8 / 76 (10.5%) | **0** / 2718 |
-| b skip 2 consecutive | 5 / 44 | 0 / 1914 | 14 / 75 | 0 / 2717 |
-| c instruction bit-flip | 21 / 1216 (1.7%) | **0** / 42096 | 41 / 1904 (2.2%) | **0** / 59344 |
-| d register bit-flip | 406 / 44640 | 0 / 1899680 | 84 / 75392 | 0 / 2696256 |
-| e skip at 2 points | 106 / 946 | 0 / 1830741 | 361 / 2775 | 1 / 2000000* |
+Single faults (a + c), **what the gate looks at**:
 
-Successful attacks on `pin_protected` per build configuration:
+| image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
+|----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
+| pin_unprotected      |      814 |       41 |       41 |       41 |       90 |       57 |       41 |       93 |
+| pin_protected_basic  |        9 |       14 |       15 |       15 |       21 |       26 |       16 |        0 |
+| pin_protected        |        9 |       13 |       14 |       15 |       14 |       12 |       20 |        0 |
+| gsif_only            |       67 |        3 |        4 |        4 |        5 |        5 |       10 |        4 |
+| retry_unprotected    |      202 |       99 |       98 |       98 |       95 |       67 |       98 |       94 |
+| retry_protected      |       15 |        7 |        7 |        5 |        7 |       18 |        9 |        0 |
+| fsm_unprotected      |      262 |       52 |       52 |       35 |       61 |       53 |       35 |       44 |
+| fsm_protected        |       12 |       33 |        4 |        4 |       15 |        1 |        7 |        2 |
+| bounds_unprotected   |       76 |       57 |       57 |       57 |       43 |       42 |       57 |       43 |
+| bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| loop_unprotected     |     4073 |      114 |       71 |       71 |      267 |      410 |       71 |      232 |
+| loop_protected       |      181 |       97 |        0 |        0 |       83 |       86 |        1 |        0 |
+| select_unprotected   |      109 |       32 |       33 |       33 |       34 |       35 |       34 |       36 |
+| select_protected     |       91 |       21 |       20 |       20 |       25 |       24 |       16 |       11 |
 
-| Model | `0` | `1` | `2` | `3` | `s` | `z` | `3+lto` | `s+lto` |
-|---|---|---|---|---|---|---|---|---|
-| a skip 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| b skip 2 consecutive | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| c instruction bit-flip | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| d register bit-flip | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| e skip at 2 points | 11* | 0 | 0 | 0 | 1* | 0* | 0 | 0* |
+Of which model a, one skipped instruction:
 
-The gate (a + c) is at 0 for every optimized configuration; `baseline.txt`
-only tolerates the one fault left at opt-level 0.
+| image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
+|----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
+| pin_unprotected      |       54 |        6 |        6 |        6 |       12 |        4 |        6 |        9 |
+| pin_protected_basic  |        0 |        1 |        1 |        1 |        2 |        3 |        1 |        0 |
+| pin_protected        |        0 |        1 |        1 |        1 |        1 |        1 |        2 |        0 |
+| gsif_only            |        5 |        0 |        0 |        0 |        0 |        0 |        1 |        0 |
+| retry_unprotected    |       17 |        9 |        9 |        9 |        9 |        5 |        9 |        9 |
+| retry_protected      |        1 |        0 |        0 |        0 |        0 |        1 |        0 |        0 |
+| fsm_unprotected      |       23 |        5 |        5 |        5 |        6 |        5 |        5 |        5 |
+| fsm_protected        |        0 |        0 |        0 |        0 |        2 |        0 |        0 |        0 |
+| bounds_unprotected   |        6 |        4 |        4 |        4 |        4 |        4 |        4 |        4 |
+| bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| loop_unprotected     |      320 |       21 |       10 |       10 |       40 |       55 |       10 |       28 |
+| loop_protected       |       31 |       24 |        0 |        0 |       24 |       24 |        0 |        0 |
+| select_unprotected   |        8 |        3 |        3 |        3 |        3 |        3 |        3 |        3 |
+| select_protected     |        6 |        1 |        1 |        1 |        1 |        1 |        1 |        1 |
 
-### How it got there
+Model b, two consecutive instructions skipped:
 
-The first campaign found 13 to 18 successful single faults per optimized
-configuration (82 at opt-level 0, 6 and 11 with LTO), about as many as on
-the unprotected image. The root causes, and what was changed:
+| image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
+|----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
+| pin_unprotected      |       74 |        5 |        5 |        5 |       17 |        8 |        5 |       14 |
+| pin_protected_basic  |        0 |        0 |        0 |        0 |        1 |        2 |        0 |        0 |
+| pin_protected        |        0 |        0 |        0 |        0 |        0 |        0 |        1 |        0 |
+| gsif_only            |        5 |        0 |        0 |        0 |        0 |        0 |        2 |        0 |
+| retry_unprotected    |       20 |       11 |       11 |       11 |       11 |        7 |       11 |       11 |
+| retry_protected      |        0 |        0 |        0 |        0 |        0 |        1 |        0 |        0 |
+| fsm_unprotected      |       23 |        5 |        5 |        4 |        6 |        3 |        4 |        4 |
+| fsm_protected        |        0 |        2 |        2 |        2 |        4 |        2 |        2 |        2 |
+| bounds_unprotected   |        6 |        5 |        5 |        5 |        5 |        5 |        5 |        5 |
+| bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| loop_unprotected     |      381 |       21 |       10 |       10 |       39 |       62 |       10 |       16 |
+| loop_protected       |       31 |       24 |        0 |        0 |       25 |       25 |        0 |        0 |
+| select_unprotected   |        9 |        5 |        5 |        5 |        5 |        5 |        5 |        5 |
+| select_protected     |        6 |        3 |        3 |        3 |        2 |        2 |        2 |        1 |
+
+Model d, one register bit flipped:
+
+| image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
+|----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
+| pin_unprotected      |     5249 |      395 |      416 |      416 |      202 |       98 |      416 |      265 |
+| pin_protected_basic  |      12* |      56* |      65* |      69* |      69* |      57* |      19* |       0* |
+| pin_protected        |      10* |      78* |      87* |      96* |      69* |      51* |      80* |       1* |
+| gsif_only            |      137 |       33 |       33 |       33 |       15 |       16 |       29 |       13 |
+| retry_unprotected    |      971 |      600 |      572 |      572 |      574 |      451 |      572 |      600 |
+| retry_protected      |       9* |      33* |      40* |      31* |      22* |      31* |      31* |       5* |
+| fsm_unprotected      |      644 |      260 |      294 |      195 |      260 |      264 |      195 |      192 |
+| fsm_protected        |       0* |       0* |     108* |     108* |       0* |       0* |      95* |      16* |
+| bounds_unprotected   |      287 |      360 |      360 |      360 |      309 |      309 |      360 |      309 |
+| bounds_protected     |        0 |        0 |        0 |        0 |        0 |        4 |        0 |        0 |
+| loop_unprotected     |   13083* |      225 |        0 |        0 |      574 |      827 |        0 |      248 |
+| loop_protected       |      37* |      98* |      91* |      91* |       6* |     369* |      79* |      42* |
+| select_unprotected   |      760 |      254 |      267 |      267 |      258 |      285 |      265 |      257 |
+| select_protected     |      18* |      252 |       98 |       98 |      410 |     203* |       32 |       21 |
+
+Model e, one instruction skipped at each of two points (this includes
+every pair that contains an instruction whose skip succeeds alone):
+
+| image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
+|----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
+| pin_unprotected      |    21828 |      140 |      134 |      134 |      473 |      200 |      134 |      435 |
+| pin_protected_basic  |       9* |     269* |     258* |     258* |     486* |     965* |     304* |       0* |
+| pin_protected        |       7* |     283* |     302* |     302* |     216* |     222* |     611* |       0* |
+| gsif_only            |     1610 |        5 |        7 |        7 |        0 |        0 |       45 |        0 |
+| retry_unprotected    |     5044 |      320 |      311 |      311 |      434 |      276 |      311 |      433 |
+| retry_protected      |      74* |       4* |       0* |       0* |       4* |     189* |       0* |       4* |
+| fsm_unprotected      |     7444 |      206 |      197 |      184 |      313 |      320 |      184 |      253 |
+| fsm_protected        |       7* |       7* |       7* |       7* |    1009* |      11* |      22* |       6* |
+| bounds_unprotected   |      270 |       85 |       85 |       85 |      100 |      115 |       85 |      100 |
+| bounds_protected     |        3 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| loop_unprotected     |  190935* |     2694 |     1334 |     1334 |     6699 |    11147 |     1334 |     3900 |
+| loop_protected       |    5260* |    9115* |       7* |       7* |    6950* |    6669* |      14* |       3* |
+| select_unprotected   |     4059 |      146 |      197 |      197 |      228 |      327 |      198 |      228 |
+| select_protected     |     862* |      368 |      348 |      348 |      390 |      492 |      331 |      372 |
+
+For scale, at `-O3` the exhaustive single-fault campaigns are, per input,
+1 913 skips and 42 016 instruction bit flips on `pin_protected` (45 and
+1 072 on `pin_unprotected`), 5 138 and 112 816 on `retry_protected`.
+
+### What the successful single faults are
+
+Optimized configurations; opt-level 0 is not a protected configuration
+(see the crate documentation). The runner prints every site.
+
+**The all-zero candidate (all three PIN-comparing images, every
+configuration but `s+lto`).** Every single fault left on `pin_protected`
+(12 to 20), and most of those on `pin_protected_basic` and
+`retry_protected`, need the **all-zero PIN** and hit the two instructions
+that build the address of the reference PIN in the caller (`lui` /
+`addi`, or the register they write): the reference pointer then
+designates other memory, which in this image is zero (unused flash, a
+neighbouring constant), and zero equals zero. With the other four wrong
+PINs `pin_protected` is at 0 in every optimized configuration, as it was
+when only one wrong PIN was tried. `ct::eq_distinct` cannot see this: the
+two buffers are distinct. On a real part unused flash reads as `0xFF`, so
+the PIN to try there is all-ones; the simulated zero stands for "the
+value that unprogrammed memory holds". The application-side defence is to
+refuse candidates equal to the erased pattern; a library-side one would
+be a reference that carries its own redundancy (for instance a second,
+complemented copy compared in the complement domain).
+
+**Corrupted jump targets (`pin_protected_basic` at `s` and `z`: 6 to 11;
+`retry_protected` at `z`: 6, at `3+lto`: 2).** A skipped or corrupted `auipc` in front of
+a `jalr` inside an out-of-line library function (`SecU32::eq_plain`,
+`SecU32::set`, `GsBool::and`; shown as `SecUsize::...`, the linker folds
+the identical 32-bit functions) makes the call land elsewhere in the
+caller. `pin_protected_basic` then reaches its hard-coded unlock: this is
+exactly what sealing the command under the decision removes
+(`pin_protected`: 0 such faults). On `retry_protected` at `z` the landing
+point is the accepted branch, and the register that `unseal` reads
+happens to hold the `TRUE` of an earlier, unrelated comparison: every
+`TRUE` unseals. Chaining `FlowSig::unseal`, as the documentation of
+`GsBool::unseal` suggests, binds the word to the path as well; the image
+does not do that. At `3+lto` the same branch is reached through a
+compressed load (`c.lw a0, 56(sp)`) whose flipped length bit turns it,
+with the 16 bits that follow, into an always-taken branch. At `s` and `z`
+`pin_protected_basic` also loses to one flipped register number in the
+move of a pointer argument of `ct::eq` (the reference compared with
+itself), which `ct::eq_distinct` catches in `pin_protected`.
+
+**`ct::eq_u32` (`select_protected`, every configuration: 9 to 12).** The
+two plain operands are spilled to their volatile slots by two adjacent
+stores (`c.sw a0, 0(sp)`; `c.sw a1, 4(sp)`, `src/ct.rs:220`). One flipped
+bit in the source register of either store puts the same operand in both
+slots, and both domains then honestly compare it with itself: `TRUE` for
+any input. Skipping the second store, or redirecting it, leaves a stale
+slot that equals an all-zero token. Flipping one bit of the immediate
+that materializes the reference in the caller matches the token that
+differs in that one bit. This is the plain-operand counterpart of the
+aliased-pointer case that `ct::eq_distinct` exists for. In the caller,
+five more faults per configuration without LTO flip the link register of
+the `jalr` that calls `ct::eq_u32`: the return address is not written,
+the function returns onto its own call and runs a second time on the
+registers that the first run left.
+
+**`ct::select_bytes` / `ct::cond_copy` (`select_protected`: 1 to 4 in
+the library, 1 to 3 in the caller).**
+(1) Each of the two masks of `select_masks` is finished by one
+instruction (`snez` then `c.addi a1, a1, -1`, inlined at `src/ct.rs:412`
+and `:454`); a flipped register number applies the `-1` of the "false"
+mask to the "true" mask instead: the two masks are swapped, their
+exclusivity check (`mt ^ mf`) still holds, and the read-back pass, which
+uses the same masks, agrees. (2) A flipped register
+number in the move of the `if_false` pointer (`c.add s1, zero, a5` ->
+`a3`, `src/ct.rs:406`), or one flipped bit in the caller's address of the
+decoy (`addi a5, a5, 1480` -> `1472`, the real key sits 8 bytes before
+it), makes both sources the real key. (3) At `-O2`/`-O3`, with the
+all-zero token, a mask byte stored one slot off (`sb a7, 3(sp)` ->
+`2(sp)`, the `Volatile::new` of `src/ct.rs:412`).
+
+**`SecSwitch` (most of the 1 to 33 of `fsm_protected`).** As documented, the tracker is
+checked by `end()` *after* the `match`: it detects a wrong arm, it does
+not prevent it. A branch of the `match` whose target is one bit away from
+the RESET arm (`beq s1, a0, ...`, `blt a3, s1, ...` in `dispatch`), or a
+library prologue that one flipped bit turns into a jump there
+(`SecU32::eq_plain+0`, `c.addi sp, sp, -16` -> `c.jal`, opt-level 1; a
+skipped `auipc` in the same function at `s`), runs the RESET handler;
+`end()` then fires, too late. The two actions that are sealed under their
+decision (open the session, export) are reached by at most one fault per
+configuration: the artefact below, and at `3+lto` one flipped register
+number in the `lui` that builds a pointer of the PIN compare.
+
+**`counted` (`loop_protected` at `1`, `s`, `z`: 83 to 97).** `counted`
+proves that the loop *header* ran the expected number of times; its
+documentation says that it cannot see a fault inside one body. Where the
+round function is not inlined, the body of the key stretch is one call:
+skipping it (`jalr` to `stretch_round`, or the move of its result) in any
+of the 12 rounds publishes a key stretched with 11 rounds, and the count
+is right. At `-O2`/`-O3` the round is inlined, a single fault only
+corrupts the key, and the image is at 0. The wipe, which reads the key
+slot back, loses to at most 3 faults (`z`, `3+lto`: one corrupted address
+computation that the write loop and the read-back loop share).
+
+**An artefact of the stored PIN (`retry_protected` and `fsm_protected` at
+`s`, `z`: 1 to 2).** The stored PIN is `01 02 03 04`, which is also the
+loop index plus one while the candidate is copied: a flipped register
+number in that store (`sb a3, 0(a1)`) writes the right byte over the
+wrong one.
+
+**`retry_protected`, the free guess (1 per configuration at `1`, `2`,
+`3`, `3+lto`; 1 at `z`).** A flipped register number in the move that
+passes the `CallStack` to `push` (`c.add a0, zero, s2` -> `s6`), and at
+`z` one flipped bit in the offset of a `jalr` inside
+`SecU32Dual::verify`: the run derails and ends with the verdict given and
+the stored counter untouched.
+
+`bounds_protected` is at 0 for every single fault in every configuration,
+including opt-level 0.
+
+### How the scenarios got here
+
+The first version of two protected images did not use everything the
+documentation offers, and lost for that reason; one goal was too wide.
+The numbers above are after these changes.
+
+* `loop_protected` only counted the loops. Skipping one of the eight
+  stores of the wipe, or the call to `stretch` or to `wipe` itself, won
+  (10 skips at `-O3`). It now reads the key slot back in a second guarded
+  loop and registers both routines in a `CallStack`, with `assert_ran`
+  before the result is used.
+* `retry_protected` had no `CallStack` and no `FlowSig`. At `-Os`, a
+  skipped stack adjustment or a skipped reload of `ra` in a library
+  function (`SecU32::verify`, `SecU32Dual::get`, ...) returned to the
+  caller's caller, past the write of the counter (with two of the five
+  PINs: 42 single faults at `-Os`, 10 at `-O3`, against 7 and 5 for the
+  current image on the same two). It now pays for the attempt in a routine that is
+  registered in the `CallStack`, follows the path with a `FlowSig`, and
+  reads the stored counter again just before the verdict.
+* The out-of-range write was first "any store outside the window". Most
+  of the successes were unrelated stores that a flipped bit sent through
+  a register that held the buffer address. The goal is now the requested
+  byte value outside the window; other stray stores there are memory
+  corruption like a stray store into RAM, which no scenario scores.
+
+### How the library got here
+
+The first campaign (one PIN scenario, one wrong PIN) found 13 to 18
+successful single faults per optimized configuration on `pin_protected`
+(82 at opt-level 0), about as many as on the unprotected image. The root
+causes, and what was changed:
 
 1. **Decisions were turned into hardened constants by a branch.**
    `if d { TRUE } else { FALSE }` compiles to `beqz` + "load FALSE, jump"
@@ -181,36 +486,30 @@ the unprotected image. The root causes, and what was changed:
    under the decision (`GsBool::seal`, at compile time) and unsealed
    inside `do_unlock` (`GsBool::unseal`): wherever execution comes from,
    the word written is only right if the decision in hand is `TRUE`.
-   `pin_protected` therefore writes the unlock register itself instead of
-   calling the shared `unlock()` helper, which hard-codes the command.
 5. `pin_protected` branched with `gs_if!((ok == GsBool::TRUE) ..)`, a
    plain one-bit comparison; it now passes the `GsBool` itself.
 
-With the new library and the *old* firmware source (plain `ct::eq`,
-`unlock()` with its constant), what remains is exactly points 3 and 4:
-0 to 7 single faults depending on the configuration (5 at opt-level 0),
-all of them corrupted jump targets (including a 32-bit instruction whose
-flipped length bit leaves a 16-bit jump behind) or the aliased pointer. Those two need the application to
-follow the patterns above; the library cannot do it alone.
+Points 3 and 4 need the application to follow a pattern; the library
+cannot do it alone. `pin_protected_basic` keeps measuring the image that
+does not.
 
-### What is left
+### The other models
 
-* **Opt-level 0: one single fault** (and one register flip of the same
-  kind). Unoptimized code loads `PIN_LEN` once and passes that register
-  as both lengths, so one flipped bit (`li a3, 4` -> `li a3, 0`) turns
-  the call into a comparison of two empty strings, which are equal.
-  Optimized builds materialize the two lengths separately. Unoptimized
-  builds are not a protected configuration.
-* **Double glitches**: the pairs that still succeed skip the one
-  instruction that brings in the differing byte in *each* of the two
-  passes of the compare (for instance the `or` into the accumulator of
-  the first loop and the load of the second), or, at opt-level 0, two
-  matching instructions of out-of-line helpers. That is the limit of a
-  two-domain design.
-* On `gsif_only` (a `gs_if!` on two plain integers) no single fault on
-  the macro itself succeeds; the ones listed corrupt the plain inputs
-  before the macro, or the jump from the reset vector. `gs_if!` protects
-  the branch, not a decision computed on unprotected values.
+Models b, d and e are reported, not gated, and their successful faults
+have not been analysed site by site (the runner lists them). Two things
+to keep in mind when reading their tables:
+
+* model e counts every pair that contains an instruction whose skip
+  already succeeds alone; the runner prints how many pairs need both
+  faults;
+* a register flip can hit the plain values that the scenarios cannot
+  avoid (a candidate pointer and its length, the command code, the
+  password, the address handed to the raw write) and every return
+  address.
+
+On `gsif_only` the single faults that succeed corrupt the plain operands
+before the macro (and, at `s`, the jump from the reset vector). `gs_if!`
+protects the branch, not a decision computed on unprotected values.
 
 ## Is the simulator right?
 
@@ -218,31 +517,50 @@ follow the patterns above; the library cannot do it alone.
   were cross-checked with GNU objdump, the encodings that must be
   rejected, and the instruction semantics including the corner cases of
   the specification (division by zero, signed overflow, `mulh*`, shift
-  amounts, sign extension of loads and immediates, `x0`), the device
-  registers, the traps and the three fault hooks.
+  amounts, sign extension of loads and immediates, `x0`), the traps, the
+  three fault hooks, every device register and every attacker goal, and
+  the counting of a fault over several inputs.
 * Before every campaign the `selftest` firmware runs an integer workload
   (ALU through a jump table, multiply/divide in all signedness
   combinations, 64-bit arithmetic, byte/halfword memory accesses, a sort,
   recursion; about 110 000 instructions per seed) and the runner runs the
   **same Rust source natively**; the outputs must be identical, for five
   seeds, in every build configuration.
-* Each victim must unlock with the right PIN and reject the wrong one
-  without any detection before its campaign starts.
+* Every image must behave exactly as the native model of its scenario on
+  every input before it is attacked (see above).
+* A scenario whose unprotected twin loses to no single fault is reported
+  as such.
 
 ## Limits
 
-* A model, not silicon: no multi-bit or stuck-at faults, no faults on
-  memory cells at rest, no timing. A real glitch can do things none of
-  the five models covers, and many simulated faults are not reachable in
-  practice.
-* Faults are injected into the wrong-PIN run only. "Success" is the
-  unlock; other goals (keeping the try counter from being decremented,
-  for instance) are not scored.
+* **Simulated faults.** A model, not silicon: no multi-bit or stuck-at
+  faults, no faults on memory cells at rest or on data in transit, no
+  timing, no power or EM side channel. A real glitch can do things none
+  of the five models covers, and many simulated faults are not reachable
+  in practice.
+* **The chosen fault models.** Skips and single bit flips, at most two
+  skips per run. The gate only looks at single faults.
+* **One compiler version, one instruction set.** rustc 1.100.0 for
+  RV32IMC. The compiler makes different choices on other versions and
+  architectures (there is no Thumb simulator); the root causes above are
+  source-level and carry over, the counts do not.
+* **Small programs, a few inputs.** Six scenarios of a few hundred to a
+  few thousand instructions, two to five attacker inputs each. A zero
+  means that no modelled fault won on these inputs. The inputs are fixed:
+  an input chosen for a given fault (a candidate equal to whatever a
+  corrupted pointer reads, for instance) is only covered where one of the
+  fixed inputs happens to be it, like the all-zero PIN.
+* **What counts as a success is narrow.** One goal per scenario, observed
+  through the device registers. Stray stores into RAM or device memory, a
+  leaked intermediate value, a denial of service (a bricked counter, a
+  detection that a real handler would answer with a wipe) are not scored.
+  The bounds scenario does not see a write that wraps around the address
+  space (it traps in the simulator).
+* **Unused flash reads as zero**, and RAM starts zeroed.
 * Loads and stores at unaligned addresses are allowed; a core that traps
   on them would turn a few outcomes into crashes.
-* RISC-V only. The compiler makes different choices on other
-  architectures; the root causes above are source-level and carry over,
-  the counts do not.
-* Only the primitives used by the PIN scenario are exercised
-  (`GsBool::and`/`or`/`not`, `ct::eq_u32`, `ct::select_u32`, `SecSwitch`
-  and `Jitter` are not).
+* **Not exercised:** `Jitter`, `SecU8`/`SecU16`/`SecU64` and the 64-bit
+  `ct` functions, the secure arithmetic beyond `dec` and the comparisons,
+  `SecState::try_transition` / `get`, `SecSwitch::end_any`,
+  `StepCounter::track`, `CallStack::enter` guards, `FlowSig::unseal`, the
+  `link-handler` feature. The glitch handler only reports.
