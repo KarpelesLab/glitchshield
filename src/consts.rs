@@ -109,13 +109,12 @@ pub const ALL_ENUMS: [u32; 32] = [
 
 /// The crate's own non-enum constants: boolean encodings and incoherent
 /// markers.
-const RESERVED: [u32; 6] = [
+const RESERVED: [u32; 5] = [
     crate::GsBool::TRUE.to_raw(),
     crate::GsBool::FALSE.to_raw(),
     crate::GsBool::UNKNOWN.to_raw(),
     INCOH_SWITCH,
-    INCOH_ARM,
-    INCOH_SIG,
+    FLOW_START,
 ];
 
 const fn distant(a: u32, b: u32) -> bool {
@@ -180,10 +179,8 @@ const _: () = assert!(well_separated(&ALL_ENUMS));
 
 /// "No switch case executed yet".
 pub(crate) const INCOH_SWITCH: u32 = 0x0C2E_0A7C;
-/// "No call authorized".
-pub(crate) const INCOH_ARM: u32 = 0xC5A3_0E53;
-/// "No flow signature active".
-pub(crate) const INCOH_SIG: u32 = 0x2388_988C;
+/// Where every flow signature starts.
+pub(crate) const FLOW_START: u32 = 0x2388_988C;
 
 #[cfg(test)]
 mod tests {
@@ -203,7 +200,7 @@ mod tests {
         assert!(!well_separated(&[ENUM_0, ENUM_1, ENUM_0 ^ 0x7F]));
         assert!(!well_separated(&[ENUM_0, !ENUM_0 ^ 0x7F]));
         assert!(!well_separated(&[GsBool::TRUE.to_raw() ^ 0x7]));
-        assert!(!well_separated(&[INCOH_ARM]));
+        assert!(!well_separated(&[FLOW_START]));
         assert!(!well_separated(&[!GsBool::FALSE.to_raw()]));
     }
 
@@ -217,10 +214,10 @@ mod tests {
         let all = bools
             .iter()
             .chain(&ALL_ENUMS)
-            .chain(&[INCOH_SWITCH, INCOH_ARM, INCOH_SIG])
+            .chain(&[INCOH_SWITCH, FLOW_START])
             .copied()
             .collect::<std::vec::Vec<u32>>();
-        assert_eq!(all.len(), 38);
+        assert_eq!(all.len(), 37);
         assert_eq!(ALL_ENUMS[..16], ENUMS);
 
         for (i, a) in all.iter().enumerate() {

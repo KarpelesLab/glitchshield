@@ -67,7 +67,6 @@ mod flowsig;
 mod gsbool;
 mod handler;
 mod jitter;
-mod permit;
 mod secbytes;
 mod secenum;
 mod secval;
@@ -78,7 +77,7 @@ pub use flow::__private;
 pub use flow::{
     Counted, SecSwitch, StepCounter, Tracked, counted, counted_fold, switch_default_attack,
 };
-pub use flowsig::{FlowSig, flowsig_expect, flowsig_step};
+pub use flowsig::{FlowSig, Sealed};
 pub use gsbool::GsBool;
 #[cfg(all(test, feature = "link-handler"))]
 pub(crate) use handler::set_glitch_handler;
@@ -86,7 +85,6 @@ pub(crate) use handler::set_glitch_handler;
 pub use handler::{GlitchHandler, clear_glitch_handler, set_glitch_handler};
 pub use handler::{Reason, glitch_trigger};
 pub use jitter::Jitter;
-pub use permit::Permit;
 pub use secbytes::SecBytes;
 pub use secenum::{SecEnum, SecState};
 pub use secval::{

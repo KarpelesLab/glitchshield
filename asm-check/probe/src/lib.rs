@@ -19,7 +19,7 @@
 
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
-    FlowSig, GsBool, Jitter, Permit, Reason, SecBytes, SecState, SecSwitch, SecU32, SecU32Dual,
+    FlowSig, GsBool, Jitter, Reason, Sealed, SecBytes, SecState, SecSwitch, SecU32, SecU32Dual,
     SecU64, StepCounter, counted, counted_fold, ct, gs_enum, gs_if, range_check,
     switch_default_attack,
 };
@@ -554,43 +554,26 @@ pub extern "C" fn gs_probe_state_transition(state: &mut SecState<Lock>) {
 // --------------------------------------------------------------- flowsig
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_flowsig_update(sig: &mut FlowSig, step_id: u32) {
-    sig.update(step_id);
+pub extern "C" fn gs_probe_flowsig_step(flow: &mut FlowSig, step_id: u32) {
+    flow.step(step_id);
+}
+
+/// The decision is folded into the signature, not branched on.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_flowsig_grant(flow: &mut FlowSig, step_id: u32, decision: u32) {
+    flow.grant(step_id, GsBool::from_raw(decision));
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_flowsig_verify(sig: &FlowSig, expected: u32) {
-    sig.verify(expected);
+pub extern "C" fn gs_probe_flowsig_verify(flow: &FlowSig, expected: u32) {
+    flow.verify(expected);
 }
 
-/// The live signature releases the sealed word (a run-time value here).
+/// The stored signature releases the sealed word.
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_flowsig_unseal(sig: &FlowSig, expected: u32, sealed: u32) -> u32 {
-    sig.unseal(expected, sealed)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_flowsig_suspend(sig: &mut FlowSig) -> u32 {
-    sig.suspend()
-}
-
-// ---------------------------------------------------------------- permit
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_permit_step(permit: &mut Permit, step_id: u32) {
-    permit.step(step_id);
-}
-
-/// The decision is folded into the state, not branched on.
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_permit_grant(permit: &mut Permit, step_id: u32, decision: u32) {
-    permit.grant(step_id, GsBool::from_raw(decision));
-}
-
-/// The stored state releases the sealed word, then moves on.
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_permit_unseal(permit: &mut Permit, expected: u32, sealed: u32) -> u32 {
-    permit.unseal(expected, sealed)
+pub extern "C" fn gs_probe_flowsig_unseal(flow: &FlowSig) -> u32 {
+    const SEALED: Sealed = FlowSig::seal(&[ENUM_0, ENUM_1], 0x3CA5_96C3);
+    flow.unseal(SEALED)
 }
 
 // -------------------------------------------------------------- secbytes

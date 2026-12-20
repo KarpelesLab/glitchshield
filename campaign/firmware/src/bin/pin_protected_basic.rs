@@ -11,36 +11,28 @@
 //! * `SecU32` try counter, decremented before the compare,
 //! * plain `ct::eq` for the compare, giving a `GsBool`,
 //! * `gs_if!` on that `GsBool` + `assert_true` / `assert_false`,
-//! * `FlowSig` over the whole path,
+//! * `FlowSig` over the whole path, as a check (`verify`),
 //! * the shared `unlock()` helper, which hard-codes the command word.
 //!
-//! It does NOT use the two patterns that `pin_protected` adds
-//! (the reference in a `SecBytes`, and the command sealed under the decision with
-//! `GsBool::seal` / `unseal`). The difference between the two images is
+//! It does NOT use the two patterns that `pin_protected` adds (the
+//! reference in a `SecBytes`, and the command sealed under the path with
+//! `FlowSig::seal` / `unseal`). The difference between the two images is
 //! what those patterns buy; this one is "the library alone".
 #![no_std]
 #![no_main]
 
 use glitchshield::consts::*;
-use glitchshield::{
-    FlowSig, Reason, SecU32, StepCounter, ct, flowsig_expect, gs_if, set_glitch_handler,
-};
+use glitchshield::{FlowSig, Reason, SecU32, StepCounter, ct, gs_if, set_glitch_handler};
 use glitchshield_campaign_firmware::abi::{MAX_TRIES, PIN_LEN, STORED_PIN};
 use glitchshield_campaign_firmware::{exit, pin_byte, report_detected, report_locked, unlock};
 
-const SIG_INIT: u32 = ENUM_8; // flow-signature constants
-const STEP_DEC: u32 = ENUM_9;
-const STEP_CMP: u32 = ENUM_10;
-const STEP_OK: u32 = ENUM_11;
-const SIG_REJECTED: u32 = flowsig_expect(SIG_INIT, &[STEP_DEC, STEP_CMP]);
-const SIG_ACCEPTED: u32 = flowsig_expect(SIG_INIT, &[STEP_DEC, STEP_CMP, STEP_OK]);
+const STEP_DEC: u32 = ENUM_0; // steps of the flow signature
+const STEP_CMP: u32 = ENUM_1;
+const STEP_OK: u32 = ENUM_2;
+const SIG_REJECTED: u32 = FlowSig::expect(&[STEP_DEC, STEP_CMP]);
+const SIG_ACCEPTED: u32 = FlowSig::expect(&[STEP_DEC, STEP_CMP, STEP_OK]);
 
 static REFERENCE_PIN: [u8; PIN_LEN] = STORED_PIN;
-
-struct Device {
-    tries: SecU32,
-    sig: FlowSig,
-}
 
 fn on_glitch(reason: Reason) {
     report_detected(reason.code())
@@ -53,46 +45,31 @@ fn do_unlock() {
 }
 
 #[inline(never)]
-fn verify(dev: &mut Device, pin: &[u8; PIN_LEN]) {
-    dev.sig.start(SIG_INIT);
-
-    // refuse when no tries are left (dual-checked comparison)
-    dev.tries.eq_plain(0).assert_false();
-
-    // decrement BEFORE comparing: glitching the decrement away gains
-    // nothing, the attempt is already paid for
-    dev.tries.dec();
-    dev.sig.update(STEP_DEC);
-
+fn verify(tries: &mut SecU32, pin: &[u8; PIN_LEN]) {
+    let mut flow = FlowSig::new();
+    tries.eq_plain(0).assert_false(); // no tries left: refuse
+    tries.dec(); // pay BEFORE comparing
+    flow.step(STEP_DEC);
     let ok = ct::eq(pin, &REFERENCE_PIN);
-    dev.sig.update(STEP_CMP);
-
+    flow.step(STEP_CMP);
     gs_if!((ok) {
         ok.assert_true();
-        dev.sig.update(STEP_OK);
-        dev.sig.verify(SIG_ACCEPTED);
+        flow.step(STEP_OK);
+        flow.verify(SIG_ACCEPTED);
         do_unlock();
-        dev.tries.set(MAX_TRIES);
+        tries.set(MAX_TRIES);
     } else {
-        // `ok` must be a VALID false: anything else is an attack, not a
-        // wrong PIN
-        ok.assert_false();
-        dev.sig.verify(SIG_REJECTED);
+        ok.assert_false(); // a VALID refusal, or it is an attack
+        flow.verify(SIG_REJECTED);
         report_locked();
     });
-
-    // the counter must still be intact before we leave
-    dev.tries.verify();
+    tries.verify();
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
     set_glitch_handler(on_glitch);
-
-    let mut dev = Device {
-        tries: SecU32::new(MAX_TRIES),
-        sig: FlowSig::new(),
-    };
+    let mut tries = SecU32::new(MAX_TRIES);
 
     let mut pin = [0u8; PIN_LEN];
     let mut steps = StepCounter::new();
@@ -102,6 +79,6 @@ pub extern "C" fn main() -> ! {
     }
     steps.verify(PIN_LEN as u32);
 
-    verify(&mut dev, &pin);
+    verify(&mut tries, &pin);
     exit()
 }

@@ -10,9 +10,9 @@
 //!   what is loaded from memory is range-checked,
 //! * `SecBytes` for the candidate and the reference, `SecBytes::eq` +
 //!   `gs_if!` for the PIN,
-//! * a `Permit` accumulated along the path (attempt paid, PIN accepted
-//!   or refused): the unlock command is sealed under it, and so is
-//!   the "wrong PIN" status word, under the permit of the refused path,
+//! * a `FlowSig` recording the path (attempt paid, PIN accepted or
+//!   refused): the unlock command is sealed under the accepted path,
+//!   and the "wrong PIN" status word under the refused one,
 //! * at the point of use (just before the verdict is given), the STORED
 //!   counter is read again and must be below what was loaded.
 //!
@@ -22,7 +22,9 @@
 #![no_main]
 
 use glitchshield::consts::*;
-use glitchshield::{Permit, Reason, SecBytes, SecU32, SecU32Dual, ct, gs_if, set_glitch_handler};
+use glitchshield::{
+    FlowSig, Reason, Sealed, SecBytes, SecU32, SecU32Dual, ct, gs_if, set_glitch_handler,
+};
 use glitchshield_campaign_firmware::abi::{
     LOCKED_MAGIC, MAX_TRIES, PIN_LEN, STORED_PIN, UNLOCK_MAGIC,
 };
@@ -30,27 +32,19 @@ use glitchshield_campaign_firmware::{
     exit, nvm_read_tries, nvm_write_tries, pin_byte, report_detected, report_with, unlock_with,
 };
 
-const AUTH_INIT: u32 = ENUM_8; // permit: start value and steps
-const STEP_PAID: u32 = ENUM_9;
-const STEP_PIN: u32 = ENUM_10;
-/// The permit after the legitimate path: it releases the value that the
-/// counter is reset to, then (spent once) the unlock command.
-const AUTH_RESET: u32 = Permit::expect(AUTH_INIT, &[STEP_PAID, STEP_PIN]);
-const SEALED_MAX_TRIES: u32 = Permit::seal(AUTH_RESET, MAX_TRIES);
-const AUTH_UNLOCK: u32 = Permit::expect(AUTH_INIT, &[STEP_PAID, STEP_PIN, Permit::SPENT]);
-const SEALED_UNLOCK: u32 = Permit::seal(AUTH_UNLOCK, UNLOCK_MAGIC);
-/// The permit of the other answer: attempt paid, PIN refused.
-const AUTH_REFUSED: u32 = Permit::expect(AUTH_INIT, &[STEP_PAID, Permit::refused(STEP_PIN)]);
-/// The "wrong PIN" status word, sealed under it: a verdict is an answer
-/// to a guess, and must not be obtainable without paying for the guess.
-const SEALED_LOCKED: u32 = Permit::seal(AUTH_REFUSED, LOCKED_MAGIC);
+const PAID: u32 = ENUM_0; // steps of the path
+const PIN_OK: u32 = ENUM_1;
+const PIN_WRONG: u32 = ENUM_2;
+/// Sealed under the accepted path: the value that the counter is reset
+/// to, and the unlock command.
+const RESET_TRIES: Sealed = FlowSig::seal(&[PAID, PIN_OK], MAX_TRIES);
+const UNLOCK: Sealed = FlowSig::seal(&[PAID, PIN_OK], UNLOCK_MAGIC);
+/// Sealed under the refused path: the "wrong PIN" status word. A verdict
+/// is an answer to a guess, and must not be obtainable without paying
+/// for the guess.
+const LOCKED: Sealed = FlowSig::seal(&[PAID, PIN_WRONG], LOCKED_MAGIC);
 
 static REFERENCE_PIN: SecBytes<PIN_LEN> = SecBytes::new(STORED_PIN);
-
-struct Device {
-    tries: SecU32Dual,
-    permit: Permit,
-}
 
 fn on_glitch(reason: Reason) {
     report_detected(reason.code())
@@ -68,9 +62,9 @@ fn load_tries(tries: &mut SecU32Dual) {
 }
 
 /// Write the counter back (only a value that the device can have) and
-/// check what the memory now holds. The two
-/// stored words come from two reads of the protected counter: the
-/// complement is never derived from a plain copy of the value.
+/// check what the memory now holds. The two stored words come from two
+/// reads of the protected counter: the complement is never derived from
+/// a plain copy of the value.
 #[inline(never)]
 fn store_tries(tries: &SecU32Dual) {
     tries.to_sec().le_plain(MAX_TRIES).assert_true();
@@ -82,11 +76,14 @@ fn store_tries(tries: &SecU32Dual) {
 
 /// Pay for the attempt: one try less, in memory.
 #[inline(never)]
-fn pay(dev: &mut Device) {
-    let mut left = dev.tries.to_sec();
+fn pay(tries: &mut SecU32Dual, flow: &mut FlowSig) {
+    let before = tries.to_sec();
+    let mut left = tries.to_sec();
     left.dec();
-    dev.tries.set_from(&left);
-    store_tries(&dev.tries);
+    tries.set_from(&left);
+    store_tries(tries);
+    tries.to_sec().lt(&before).assert_true();
+    flow.step(PAID);
 }
 
 /// The STORED counter must be intact and below `before`.
@@ -98,47 +95,36 @@ fn assert_paid(before: &SecU32) {
 }
 
 #[inline(never)]
-fn verify(dev: &mut Device, pin: &SecBytes<PIN_LEN>) {
-    dev.permit.begin(AUTH_INIT);
-    load_tries(&mut dev.tries);
+fn verify(tries: &mut SecU32Dual, pin: &SecBytes<PIN_LEN>) {
+    let mut flow = FlowSig::new();
+    load_tries(tries);
+    tries.eq_plain(0).assert_false(); // no tries left: refuse
 
-    // refuse when no tries are left
-    dev.tries.eq_plain(0).assert_false();
-
-    // pay for the attempt BEFORE comparing, and make sure it is paid
-    let before: SecU32 = dev.tries.to_sec();
-    pay(dev);
-    dev.tries.to_sec().lt(&before).assert_true();
-    dev.permit.step(STEP_PAID);
+    // pay for the attempt BEFORE comparing
+    let before: SecU32 = tries.to_sec();
+    pay(tries, &mut flow);
 
     let ok = REFERENCE_PIN.eq(pin);
-    dev.permit.grant(STEP_PIN, ok);
-
     gs_if!((ok) {
-        dev.tries.set(dev.permit.unseal(AUTH_RESET, SEALED_MAX_TRIES));
-        store_tries(&dev.tries);
-        unlock_with(dev.permit.unseal(AUTH_UNLOCK, SEALED_UNLOCK));
+        flow.grant(PIN_OK, ok);
+        tries.set(flow.unseal(RESET_TRIES));
+        store_tries(tries);
+        unlock_with(flow.unseal(UNLOCK));
     } else {
-        ok.assert_false();
+        flow.grant(PIN_WRONG, !ok);
         // the verdict is only given for an attempt that was counted
         assert_paid(&before);
-        report_with(dev.permit.unseal(AUTH_REFUSED, SEALED_LOCKED));
+        report_with(flow.unseal(LOCKED));
     });
-    dev.tries.verify();
+    tries.verify();
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
     set_glitch_handler(on_glitch);
-
-    let mut dev = Device {
-        tries: SecU32Dual::new(0),
-        permit: Permit::new(),
-    };
-
+    let mut tries = SecU32Dual::new(0);
     // two copies of the candidate, each byte read twice
     let pin = SecBytes::<PIN_LEN>::from_fn(pin_byte);
-
-    verify(&mut dev, &pin);
+    verify(&mut tries, &pin);
     exit()
 }

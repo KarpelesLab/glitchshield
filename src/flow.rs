@@ -50,7 +50,7 @@ use crate::volatile::{Volatile, barrier};
 /// * **Covered:** a skipped or inverted conditional branch, a corrupted
 ///   decision value, an invalid/undecided `GsBool`. A jump that lands
 ///   *inside* an arm, behind its check, is not: make the action need the
-///   decision ([`GsBool::unseal`], [`Permit`](crate::Permit)).
+///   decision ([`GsBool::unseal`], [`FlowSig`](crate::FlowSig)).
 /// * **`GsBool` condition:** the decision is as strong as whatever
 ///   produced the value ([`SecU32::eq`](crate::SecU32::eq),
 ///   [`ct::eq`](crate::ct::eq), ... are dual-domain themselves). This is
@@ -248,7 +248,7 @@ pub mod __private {
 ///
 /// A jump can also land *behind* the entry check. For an arm whose
 /// effect is not authorized by anything else (a state, a
-/// [`Permit`](crate::Permit)), keep what the effect needs sealed under
+/// [`FlowSig`](crate::FlowSig)), keep what the effect needs sealed under
 /// the case ([`seal`](Self::seal)) and take it from the tracker with
 /// [`unseal`](Self::unseal): the word is computed from the stored
 /// selector.
@@ -606,7 +606,7 @@ pub fn counted<I: IntoIterator>(iter: I, expected: u32) -> Counted<I::IntoIter> 
 /// ```
 ///
 /// Like every function that returns a plain value, its result is only
-/// as good as the call: record a step of a [`Permit`](crate::Permit) in
+/// as good as the call: record a step of a [`FlowSig`](crate::FlowSig) in
 /// the routine that contains the loop, and let the caller require it.
 pub fn counted_fold<const ROUNDS: u32, T: Copy + PartialEq>(
     init: T,

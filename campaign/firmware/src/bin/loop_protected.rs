@@ -14,7 +14,7 @@
 //!   inside one body, and a routine of its own builds the address of
 //!   the key slot again instead of sharing a (possibly corrupted) one
 //!   with the loop that wrote;
-//! * the stretch and the wipe each record a step of a `Permit` when
+//! * the stretch and the wipe each record a step of a `FlowSig` when
 //!   they are done: `main` requires the first one before it publishes
 //!   the key, and "wiped" is signalled with a word sealed under the
 //!   whole path (stretch, wipe, hardened verdict of the read-back).
@@ -27,35 +27,33 @@
 
 use glitchshield::consts::*;
 use glitchshield::{
-    GsBool, Permit, Reason, SecU32, StepCounter, counted, counted_fold, set_glitch_handler,
+    FlowSig, GsBool, Reason, Sealed, SecU32, StepCounter, counted, counted_fold, set_glitch_handler,
 };
 use glitchshield_campaign_firmware::abi::{ACT_WIPED, KEYSLOT_LEN, STRETCH_ROUNDS, stretch_round};
 use glitchshield_campaign_firmware::{
     action, exit, input_byte, keyslot_read, keyslot_write, publish, report_detected,
 };
 
-const AUTH_INIT: u32 = ENUM_8; // permit: start value and steps
-const STEP_STRETCHED: u32 = ENUM_11;
-const AUTH_STRETCHED: u32 = Permit::expect(AUTH_INIT, &[STEP_STRETCHED]);
-const STEP_WIPED: u32 = ENUM_9;
-const STEP_CLEAN: u32 = ENUM_10;
-const AUTH_WIPED: u32 = Permit::expect(AUTH_INIT, &[STEP_STRETCHED, STEP_WIPED, STEP_CLEAN]);
+const STRETCHED: u32 = ENUM_0; // steps of the path
+const WIPED: u32 = ENUM_1;
+const CLEAN: u32 = ENUM_2;
+const AFTER_STRETCH: u32 = FlowSig::expect(&[STRETCHED]);
 /// The "wiped" word, sealed: it is nowhere in this image.
-const SEALED_WIPED: u32 = Permit::seal(AUTH_WIPED, ACT_WIPED);
+const SIGNAL_WIPED: Sealed = FlowSig::seal(&[STRETCHED, WIPED, CLEAN], ACT_WIPED);
 
 fn on_glitch(reason: Reason) {
     report_detected(reason.code())
 }
 
 #[inline(never)]
-fn stretch(permit: &mut Permit, password: u32) -> u32 {
+fn stretch(flow: &mut FlowSig, password: u32) -> u32 {
     let key = counted_fold::<STRETCH_ROUNDS, _>(password, |_, key| stretch_round(key));
-    permit.step(STEP_STRETCHED);
+    flow.step(STRETCHED);
     key
 }
 
 #[inline(never)]
-fn wipe(permit: &mut Permit) {
+fn wipe(flow: &mut FlowSig) {
     let mut left = KEYSLOT_LEN;
     let expected = left as u32;
 
@@ -66,11 +64,12 @@ fn wipe(permit: &mut Permit) {
         steps.next(); // last statement of the body
     }
     steps.verify(expected);
-    permit.step(STEP_WIPED);
+    flow.step(WIPED);
 }
 
 /// Read the key slot back: is every byte zero now? The hardened answer
-/// goes into the permit, which is what proves that this routine ran.
+/// goes into the flow signature, which is what proves that this routine
+/// ran.
 #[inline(never)]
 fn read_back() -> GsBool {
     let mut residue = 0u8;
@@ -83,20 +82,18 @@ fn read_back() -> GsBool {
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
     set_glitch_handler(on_glitch);
-    let mut permit = Permit::new();
+    let mut flow = FlowSig::new();
 
     let password = u32::from_le_bytes([input_byte(0), input_byte(1), input_byte(2), input_byte(3)]);
-    permit.begin(AUTH_INIT);
-    let key = stretch(&mut permit, password);
-    permit.check(AUTH_STRETCHED); // the stretch ran
+    let key = stretch(&mut flow, password);
+    flow.verify(AFTER_STRETCH); // the stretch ran
     publish(key);
 
-    wipe(&mut permit);
-
+    wipe(&mut flow);
     let clean = read_back();
-    permit.grant(STEP_CLEAN, clean);
+    flow.grant(CLEAN, clean);
 
     // only right if the slot was wiped AND read back as zero
-    action(permit.unseal(AUTH_WIPED, SEALED_WIPED));
+    action(flow.unseal(SIGNAL_WIPED));
     exit()
 }

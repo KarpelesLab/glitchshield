@@ -600,26 +600,23 @@ pub const TABLE: &[Row] = &[
         "",
     ),
     // ----------------------------------------------------------- flowsig
-    row("gs_probe_flowsig_update", &[], ""),
+    row("gs_probe_flowsig_step", &[], ""),
+    row(
+        "gs_probe_flowsig_grant",
+        &[Consts(&[TRUE])],
+        "step, with the decision read from a volatile slot of its own and XORed into the step id: no branch on the decision (the constant is TRUE, folded into the id; FALSE does not appear)",
+    ),
     row(
         "gs_probe_flowsig_verify",
         &[Guards(2), Consts(&[TRUE])],
         "eq_plain + assert_bool",
     ),
-    row("gs_probe_flowsig_unseal", &[Guards(3), Consts(&[TRUE])], ""),
-    row("gs_probe_flowsig_suspend", &[Guards(1)], "get + set"),
-    // ------------------------------------------------- permit, secbytes
-    row("gs_probe_permit_step", &[], ""),
     row(
-        "gs_probe_permit_grant",
-        &[Consts(&[TRUE])],
-        "step, with the decision read from a volatile slot of its own and XORed into the step id: no branch on the decision (the constant is TRUE, folded into the id; FALSE does not appear)",
-    ),
-    row(
-        "gs_probe_permit_unseal",
+        "gs_probe_flowsig_unseal",
         &[Guards(2), Consts(&[TRUE])],
-        "eq_plain + assert_bool, the word XORed with one more read of the stored state, then one step (SPENT) from the stored state",
+        "verify, the word XORed with one more read of the stored signature",
     ),
+    // ---------------------------------------------------------- secbytes
     row(
         "gs_probe_secbytes_from_fn",
         &[Calls("glitchshield_probe_read", 2)],
@@ -696,16 +693,13 @@ pub const UNPROBED: &[(&str, &str)] = &[
     ),
     ("handler::code", "the discriminant"),
     ("consts::well_separated", "const validation helper"),
-    ("flowsig::flowsig_step", "const arithmetic"),
-    ("flowsig::flowsig_expect", "const arithmetic"),
+    ("flowsig::expect", "const arithmetic"),
     ("flowsig::seal", "const arithmetic"),
     ("gsbool::seal", "const arithmetic"),
     ("flow::seal", "const arithmetic"),
     // a single SecU32::set (gs_probe_secu32_set)
     ("flow::begin", "one SecU32::set"),
     ("flow::reset", "one SecU32::set"),
-    ("flowsig::start", "one SecU32::set"),
-    ("flowsig::resume", "one SecU32::set"),
     // One SecU32::inc. A wrapper for it is the same machine code as
     // gs_probe_secu32_inc, and the compiler then merges the two symbols.
     ("flow::next", "one SecU32::inc: gs_probe_secu32_inc"),
