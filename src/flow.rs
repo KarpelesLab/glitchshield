@@ -5,7 +5,7 @@ use crate::consts::INCOH_SWITCH;
 use crate::gsbool::{GsBool, assert_bool};
 use crate::handler::{Reason, glitch_trigger};
 use crate::secval::SecU32;
-use crate::volatile::barrier;
+use crate::volatile::{Volatile, barrier};
 
 /// Redundant `if` / `else`.
 ///
@@ -220,7 +220,64 @@ pub mod __private {
 }
 
 /// Secure switch tracking: proves that exactly the expected arm of a
-/// `match` ran.
+/// `match` ran. One protected word (8 bytes).
+///
+/// ```
+/// use glitchshield::{SecSwitch, consts::*, switch_default_attack};
+///
+/// const CMD_READ: u32 = ENUM_0;
+/// const CMD_WIPE: u32 = ENUM_1;
+/// const WIPE_COMMAND: u32 = 0x1101_A923; // what the wipe needs
+/// const SEALED_WIPE: u32 = SecSwitch::seal(CMD_WIPE, WIPE_COMMAND);
+///
+/// fn start_wipe(_command: u32) { /* ... */ }
+///
+/// let cmd = CMD_WIPE;
+/// let mut sw = SecSwitch::on(cmd); // before the `match`
+/// match cmd {
+///     CMD_READ => {
+///         sw.enter(CMD_READ); // first statement of the arm
+///         // ... effects ...
+///     }
+///     CMD_WIPE => {
+///         sw.enter(CMD_WIPE);
+///         start_wipe(sw.unseal(CMD_WIPE, SEALED_WIPE));
+///     }
+///     _ => switch_default_attack(),
+/// }
+/// sw.leave(cmd);
+/// ```
+///
+/// # Entry check, then effects
+///
+/// A check after the `match` *detects* that the wrong arm ran (a branch
+/// of the `match` whose target is one flipped bit away from another
+/// arm), when that arm's effects have already happened. The form above
+/// checks first:
+///
+/// * [`on`](Self::on) stores the selector, in protected storage, before
+///   the `match` is made on it;
+/// * [`enter`](Self::enter), at the top of every arm, requires the
+///   stored selector to be the case of that arm (hardened comparison),
+///   before any effect. It has to compare with the *stored* selector:
+///   inside an arm, the compiler knows what the matched variable is and
+///   folds any comparison on it;
+/// * [`leave`](Self::leave), after the `match`, checks that the arm of
+///   the selector was entered, exactly once.
+///
+/// A jump can also land *behind* the entry check. For an arm whose
+/// effect is not authorized by anything else (a state, a
+/// [`Permit`](crate::Permit)), keep what the effect needs sealed under
+/// the case ([`seal`](Self::seal)) and take it from the tracker with
+/// [`unseal`](Self::unseal): the word is computed from the stored
+/// selector.
+///
+/// # Detect-afterwards form
+///
+/// [`new`](Self::new), [`case`](Self::case) in the arm and
+/// [`end`](Self::end) after the `match` only record which arm ran: this
+/// is upstream's form. It costs one comparison less per `match` and
+/// does not stop the wrong arm from running.
 ///
 /// ```
 /// use glitchshield::{SecSwitch, consts::*, switch_default_attack};
@@ -239,8 +296,13 @@ pub mod __private {
 /// ```
 #[derive(Debug)]
 pub struct SecSwitch {
+    /// `INCOH_SWITCH`, the case recorded by `case`, the selector stored
+    /// by `on`, or `case ^ ENTERED` after `enter`.
     marker: SecU32,
 }
+
+/// Mark of an entered arm, XORed into its case.
+const ENTERED: u32 = 0x6C5A_93A5;
 
 impl SecSwitch {
     /// A tracker in the "no case executed yet" state.
@@ -260,6 +322,58 @@ impl SecSwitch {
     pub fn case(&mut self, case_id: u32) {
         assert_bool(self.marker.eq_plain(INCOH_SWITCH), Reason::Switch);
         self.marker.set(case_id);
+    }
+
+    /// A tracker for a `match` on `selector`, which is stored now, before
+    /// the `match`, in protected storage. To be used with
+    /// [`enter`](Self::enter) and [`leave`](Self::leave).
+    pub fn on(selector: u32) -> Self {
+        Self {
+            marker: SecU32::from(selector),
+        }
+    }
+
+    /// Entry check of an arm, to call before any of its effects: trigger
+    /// ([`Reason::Switch`]) unless the selector stored by
+    /// [`on`](Self::on) is `case_id`, the case of the arm that is
+    /// executing, and no arm was entered yet. Then record the entry.
+    pub fn enter(&mut self, case_id: u32) {
+        // LEVEL: standard (branch-target flips of the `match` into
+        // another arm)
+        assert_bool(self.marker.eq_plain(case_id), Reason::Switch);
+        // From the stored selector, not from `case_id`: a jump that lands
+        // here, behind the comparison, marks the case that was asked
+        // for, which `unseal` and `leave` of this arm then refuse.
+        self.marker ^= ENTERED;
+    }
+
+    /// Seal `word` under the case `case_id` (see
+    /// [`unseal`](Self::unseal)). `const`: meant for compile time, so
+    /// that `word` itself is nowhere in the image.
+    #[must_use]
+    pub const fn seal(case_id: u32, word: u32) -> u32 {
+        word ^ case_id ^ ENTERED
+    }
+
+    /// Inside an arm, after [`enter`](Self::enter): trigger
+    /// ([`Reason::Switch`]) unless the arm entered is `case_id`, and
+    /// release the word sealed with [`seal`](Self::seal) under it. The
+    /// result is computed from the **stored state**: code of this arm
+    /// reached by a jump that did not go through `enter`, or while
+    /// another case is selected, gets a wrong word.
+    #[must_use = "the unsealed word is the point of the call"]
+    pub fn unseal(&self, case_id: u32, sealed: u32) -> u32 {
+        assert_bool(self.marker.eq_plain(case_id ^ ENTERED), Reason::Switch);
+        sealed ^ self.marker.peek()
+    }
+
+    /// After the `match`: trigger ([`Reason::Switch`]) unless the arm of
+    /// `selector` was entered ([`enter`](Self::enter)), then reset the
+    /// tracker to the "no case executed yet" state of
+    /// [`new`](Self::new).
+    pub fn leave(&mut self, selector: u32) {
+        assert_bool(self.marker.eq_plain(selector ^ ENTERED), Reason::Switch);
+        self.marker.set(INCOH_SWITCH);
     }
 
     /// Check that `expected_case_id` is the case that ran, then reset the
@@ -434,9 +548,13 @@ impl<I: Iterator> Iterator for Tracked<'_, I> {
 /// ```
 ///
 /// Leaving the loop early with `break` or `return` triggers as well: use
-/// [`StepCounter::track`] when early exits are legitimate. The check
-/// proves that the loop *header* ran `expected + 1` times; it cannot see
-/// a fault inside one body.
+/// [`StepCounter::track`] when early exits are legitimate.
+///
+/// **What it does not prove.** The check proves that the loop *header*
+/// ran `expected + 1` times; it cannot see a fault inside one body. If
+/// the loop transforms a state round after round, and one round less is
+/// a security problem, use [`counted_fold`], which binds the count to
+/// the data.
 ///
 /// # Panics in the loop body
 ///
@@ -458,6 +576,67 @@ pub fn counted<I: IntoIterator>(iter: I, expected: u32) -> Counted<I::IntoIter> 
         expected: SecU32::from(expected),
         exhausted: SecU32::new(GsBool::FALSE.to_raw()),
     }
+}
+
+/// A loop that must run **exactly** `rounds` times *and whose every
+/// round must do its work*: `state = round(i, state)` for `i` in
+/// `0..rounds`, returning the final state.
+///
+/// [`counted`] proves that the loop header ran the expected number of
+/// times. It cannot see a fault inside one body: where the body is a
+/// call (a hash, a cipher round, a key-stretching step), skipping that
+/// one call, or the move of its result, in one iteration leaves a state
+/// that went through one round less, with a correct count. Use this
+/// function whenever the *number of rounds applied to the data* is what
+/// matters (key stretching, iterated hashing, a wipe pattern applied
+/// several times).
+///
+/// The state is kept twice, in two volatile slots, and **each round is
+/// computed twice**, once from each copy; the two copies must be equal
+/// after every round ([`Reason::Step`]). The rounds themselves are
+/// counted by [`counted`]. A round that did not run on one copy leaves
+/// that copy behind for good.
+///
+/// **Cost:** `round` is called `2 * rounds` times, and the state is
+/// stored twice (`2 * size_of::<T>()` bytes of stack). `round` must be
+/// deterministic and free of side effects that must not happen twice.
+///
+/// ```
+/// use glitchshield::counted_fold;
+///
+/// fn mix(x: u32) -> u32 {
+///     (x ^ (x >> 15)).wrapping_mul(0x2C1B_3C6D)
+/// }
+///
+/// let password = 0x0403_0201;
+/// let key = counted_fold(12, password, |_round, key| mix(key));
+/// # let mut expected = password;
+/// # for _ in 0..12 { expected = mix(expected); }
+/// # assert_eq!(key, expected);
+/// ```
+///
+/// Like every function that returns a plain value, its result is only
+/// as good as the call: let the caller prove that the routine containing
+/// the loop ran ([`CallStack::assert_ran`](crate::CallStack::assert_ran)).
+pub fn counted_fold<T: Copy + PartialEq>(
+    rounds: u32,
+    init: T,
+    mut round: impl FnMut(u32, T) -> T,
+) -> T {
+    // LEVEL: standard (one skipped call or one corrupted move of its
+    // result per iteration)
+    let mut first = Volatile::new(init);
+    let mut second = Volatile::new(init);
+    for i in counted(0..rounds, rounds) {
+        first.set(round(i, first.get()));
+        barrier();
+        second.set(round(i, second.get()));
+        barrier();
+        if first.get() != second.get() {
+            glitch_trigger(Reason::Step);
+        }
+    }
+    first.get()
 }
 
 /// Iterator returned by [`counted`]; verifies the trip count when
@@ -698,6 +877,125 @@ mod tests {
         sw.begin();
         sw.case(ENUM_5);
         sw.end(ENUM_5);
+    }
+
+    const SEALED: u32 = SecSwitch::seal(ENUM_4, 0x1101_A923);
+
+    #[test]
+    fn switch_entry_checked() {
+        panic_on_glitch();
+        assert_eq!(core::mem::size_of::<SecSwitch>(), 8);
+        let mut sw = SecSwitch::on(ENUM_4);
+        sw.enter(ENUM_4);
+        assert_eq!(sw.unseal(ENUM_4, SEALED), 0x1101_A923);
+        sw.leave(ENUM_4);
+        // back to the state of `new()`
+        sw.case(ENUM_3);
+        sw.end(ENUM_3);
+    }
+
+    /// The arm of another case: refused before its effects.
+    #[test]
+    #[should_panic(expected = "glitch: Switch")]
+    fn switch_enter_wrong_arm() {
+        panic_on_glitch();
+        let mut sw = SecSwitch::on(ENUM_3);
+        sw.enter(ENUM_4);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Switch")]
+    fn switch_enter_twice() {
+        panic_on_glitch();
+        let mut sw = SecSwitch::on(ENUM_4);
+        sw.enter(ENUM_4);
+        sw.enter(ENUM_4);
+    }
+
+    /// A jump behind `enter`: the arm was not entered.
+    #[test]
+    #[should_panic(expected = "glitch: Switch")]
+    fn switch_unseal_without_enter() {
+        panic_on_glitch();
+        let sw = SecSwitch::on(ENUM_4);
+        let _ = sw.unseal(ENUM_4, SEALED);
+    }
+
+    /// A jump behind the comparison of `enter` while another case is
+    /// selected: the mark is made from the stored selector, so the word
+    /// that the wrong arm computes from it is not its word.
+    #[test]
+    fn switch_mark_comes_from_the_selector() {
+        panic_on_glitch();
+        let mut sw = SecSwitch::on(ENUM_3);
+        sw.marker ^= ENTERED;
+        assert_ne!(SEALED ^ sw.marker.peek(), 0x1101_A923);
+        sw.leave(ENUM_3);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Switch")]
+    fn switch_unseal_other_case() {
+        panic_on_glitch();
+        let mut sw = SecSwitch::on(ENUM_3);
+        sw.enter(ENUM_3);
+        let _ = sw.unseal(ENUM_4, SEALED);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Switch")]
+    fn switch_leave_without_enter() {
+        panic_on_glitch();
+        let mut sw = SecSwitch::on(ENUM_4);
+        sw.leave(ENUM_4);
+    }
+
+    /// `case` on a tracker made with `on` is a misuse, and fails closed.
+    #[test]
+    #[should_panic(expected = "glitch: Switch")]
+    fn switch_case_after_on() {
+        panic_on_glitch();
+        let mut sw = SecSwitch::on(ENUM_4);
+        sw.case(ENUM_4);
+    }
+
+    fn mix(x: u32) -> u32 {
+        (x ^ (x >> 15)).wrapping_mul(0x2C1B_3C6D).wrapping_add(1)
+    }
+
+    #[test]
+    fn fold_ok() {
+        panic_on_glitch();
+        let mut expected = 7u32;
+        for _ in 0..12 {
+            expected = mix(expected);
+        }
+        let mut calls = 0;
+        let key = counted_fold(12, 7u32, |_, k| {
+            calls += 1;
+            mix(k)
+        });
+        assert_eq!(key, expected);
+        assert_eq!(calls, 24);
+        assert_eq!(counted_fold(0, 5u8, |_, x| x + 1), 5);
+        // the round index is passed, and the state can be any `Copy` type
+        assert_eq!(
+            counted_fold(4, [0u8; 2], |i, [a, b]| [a + i as u8, b + 1]),
+            [6, 4]
+        );
+    }
+
+    /// One round that did not do its work on one of the two copies (a
+    /// skipped call, a result moved to the wrong place).
+    #[test]
+    #[should_panic(expected = "glitch: Step")]
+    fn fold_round_skipped() {
+        panic_on_glitch();
+        let mut calls = 0;
+        let _ = counted_fold(12, 7u32, |_, k| {
+            calls += 1;
+            if calls == 9 { k } else { mix(k) }
+        });
     }
 
     #[test]
