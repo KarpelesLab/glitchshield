@@ -52,6 +52,7 @@
 //!   and, like `link-handler`, never from a library.
 //!
 //! [`CallStack`]: #
+//! [`SecSwitch`]: #
 //! [`CallStack::enter`]: #
 //! [`CallStack::disarm_verify`]: #
 //! [`CallGuard`]: #
@@ -74,9 +75,7 @@ mod volatile;
 
 #[doc(hidden)]
 pub use flow::__private;
-pub use flow::{
-    Counted, SecSwitch, StepCounter, Tracked, counted, counted_fold, switch_default_attack,
-};
+pub use flow::{Counted, StepCounter, Tracked, counted, counted_fold};
 pub use flowsig::{FlowSig, Sealed};
 pub use gsbool::GsBool;
 #[cfg(all(test, feature = "link-handler"))]

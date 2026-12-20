@@ -19,9 +19,8 @@
 
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
-    FlowSig, GsBool, Jitter, Reason, Sealed, SecBytes, SecState, SecSwitch, SecU32, SecU32Dual,
-    SecU64, StepCounter, counted, counted_fold, ct, gs_enum, gs_if, range_check,
-    switch_default_attack,
+    FlowSig, GsBool, Jitter, Reason, Sealed, SecBytes, SecState, SecU32, SecU32Dual, SecU64,
+    StepCounter, counted, counted_fold, ct, gs_enum, gs_if, range_check,
 };
 
 gs_enum! {
@@ -395,75 +394,6 @@ pub extern "C" fn gs_probe_counted(data: &[u8], expected: u32) -> u32 {
     acc
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_switch(cmd: u32) -> u32 {
-    let mut sw = SecSwitch::new();
-    let r = match cmd {
-        ENUM_0 => {
-            sw.case(ENUM_0);
-            0x1111_1111
-        }
-        ENUM_1 => {
-            sw.case(ENUM_1);
-            0x2222_2222
-        }
-        _ => switch_default_attack(),
-    };
-    sw.end(cmd);
-    r
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_switch_case(sw: &mut SecSwitch, case_id: u32) {
-    sw.case(case_id);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_switch_end(sw: &mut SecSwitch, expected: u32) {
-    sw.end(expected);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_switch_end_any(sw: &mut SecSwitch, a: u32, b: u32) {
-    sw.end_any(&[a, b]);
-}
-
-/// The entry-checked form: selector stored before the `match`, `enter`
-/// at the top of the arm, `leave` after it.
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_switch_on(cmd: u32) -> u32 {
-    let mut sw = SecSwitch::on(cmd);
-    let r = match cmd {
-        ENUM_0 => {
-            sw.enter(ENUM_0);
-            0x1111_1111
-        }
-        ENUM_1 => {
-            sw.enter(ENUM_1);
-            0x2222_2222
-        }
-        _ => switch_default_attack(),
-    };
-    sw.leave(cmd);
-    r
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_switch_enter(sw: &mut SecSwitch, case_id: u32) {
-    sw.enter(case_id);
-}
-
-/// The stored state releases the sealed word.
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_switch_unseal(sw: &SecSwitch, case_id: u32, sealed: u32) -> u32 {
-    sw.unseal(case_id, sealed)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_switch_leave(sw: &mut SecSwitch, selector: u32) {
-    sw.leave(selector);
-}
-
 /// One round of an opaque mixer, out of line: the body of the fold is a
 /// call, the case `counted_fold` exists for.
 #[inline(never)]
@@ -549,6 +479,12 @@ pub extern "C" fn gs_probe_state_expect(state: &SecState<Lock>) {
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_state_transition(state: &mut SecState<Lock>) {
     state.transition(Lock::Locked, Lock::Unlocked);
+}
+
+/// The stored code goes into the signature, both halves, no comparison.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_record(state: &SecState<Lock>, flow: &mut FlowSig) {
+    state.record(flow);
 }
 
 // --------------------------------------------------------------- flowsig

@@ -150,6 +150,12 @@ impl FlowSig {
         self.sig.fold_in(id ^ d.get() ^ TRUE);
     }
 
+    /// [`step`](Self::step) with a protected identifier, read in both
+    /// domains (see [`SecState::record`](crate::SecState::record)).
+    pub(crate) fn step_sec(&mut self, id: &SecU32) {
+        self.sig.fold_in_sec(id);
+    }
+
     /// The signature after `steps`, in order, every decision among them
     /// granted. For compile time.
     #[must_use]

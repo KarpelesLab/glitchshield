@@ -488,6 +488,18 @@ macro_rules! secure_value {
                 self.store_halves(r, cr);
             }
 
+            /// [`fold_in`](Self::fold_in) with a protected operand: its
+            /// two halves are the operands of the two domains.
+            #[allow(dead_code)] // not used at every width
+            pub(crate) fn fold_in_sec(&mut self, rhs: &Self) {
+                let (r, cr) = self.compute(
+                    Self::sec_operand(rhs),
+                    |va, p| va.rotate_left(5) ^ p,
+                    |ca, cp| !(ca.rotate_left(5) ^ cp),
+                );
+                self.store_halves(r, cr);
+            }
+
             /// Wrapping in-place increment.
             pub fn inc(&mut self) {
                 // !(a+1) = !a - 1

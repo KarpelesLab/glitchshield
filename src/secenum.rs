@@ -233,6 +233,14 @@ impl<E: SecEnum> SecState<E> {
         self.code.eq(&other.code)
     }
 
+    /// Record the current state as a step of `flow`: the stored code
+    /// itself, both halves, without a comparison. A word sealed under a
+    /// path that contains `State::Variant as u32` at that place is then
+    /// only released while the machine is in that state.
+    pub fn record(&self, flow: &mut crate::FlowSig) {
+        flow.step_sec(&self.code);
+    }
+
     /// Trigger ([`Reason::State`]) unless the machine is in `state`.
     pub fn expect(&self, state: E) {
         assert_bool(self.is(state), Reason::State);
@@ -247,10 +255,10 @@ impl<E: SecEnum> SecState<E> {
     /// Decode the current state, e.g. for a `match`.
     ///
     /// The returned enum is a plain value again, although its
-    /// representation keeps the Hamming-distant codes. Re-check the state
-    /// with [`expect`](Self::expect) inside the arm of a sensitive
-    /// `match`, or track the arm with [`SecSwitch`](crate::SecSwitch) and
-    /// [`SecEnum::code`].
+    /// representation keeps the Hamming-distant codes. For an arm that
+    /// acts, [`record`](Self::record) the state in the
+    /// [`FlowSig`](crate::FlowSig) of the operation instead of trusting
+    /// the `match`.
     pub fn get(&self) -> E {
         for &v in E::VARIANTS {
             crate::gs_if!((self.code.eq_plain(v.code())) {

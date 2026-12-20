@@ -501,46 +501,6 @@ pub const TABLE: &[Row] = &[
         "expected.set at construction; per item: steps.inc; at exhaustion: exhausted.set; at drop: exhausted and count checks. The exhausted flag is a TRUE stored by a branch, by design: the count check is what a skipped loop fails",
     ),
     row(
-        "gs_probe_switch",
-        &[Guards(5), Consts(&[TRUE])],
-        "one executed arm (case) + end",
-    ),
-    row(
-        "gs_probe_switch_case",
-        &[Guards(2), Consts(&[TRUE])],
-        "eq_plain + assert_bool + set",
-    ),
-    row(
-        "gs_probe_switch_end",
-        &[Guards(2), Consts(&[TRUE])],
-        "eq_plain + assert_bool + set",
-    ),
-    row(
-        "gs_probe_switch_end_any",
-        &[Guards(3), Consts(&[TRUE, FALSE, !TRUE])],
-        "one eq_plain + or per accepted id (a loop, counted once unless unrolled) + assert_bool + set",
-    ),
-    row(
-        "gs_probe_switch_on",
-        &[Guards(5), Consts(&[TRUE])],
-        "on (one set of the selector, before the match) + one executed arm (enter) + leave",
-    ),
-    row(
-        "gs_probe_switch_enter",
-        &[Guards(2), Consts(&[TRUE])],
-        "eq_plain on the stored selector + assert_bool + xor_plain of the stored selector with the mark: the entered state is derived from protected storage, not written as a constant, so a landing behind the comparison does not make a valid state for another case",
-    ),
-    row(
-        "gs_probe_switch_unseal",
-        &[Guards(2), Consts(&[TRUE])],
-        "eq_plain + assert_bool, then the word is XORed with one more read of the stored state, not with the constant",
-    ),
-    row(
-        "gs_probe_switch_leave",
-        &[Guards(2), Consts(&[TRUE])],
-        "eq_plain + assert_bool + set: the cost of end",
-    ),
-    row(
         "gs_probe_counted_fold",
         &[Guards(2), Calls("probe_round", 2)],
         "",
@@ -598,6 +558,11 @@ pub const TABLE: &[Row] = &[
         "gs_probe_state_try_transition",
         &[Guards(8), BOOL_DUAL, BranchFree],
         "",
+    ),
+    row(
+        "gs_probe_state_record",
+        &[MaxCondBranches(0)],
+        "one dual-domain fold of the stored code: straight-line, nothing is compared",
     ),
     // ----------------------------------------------------------- flowsig
     row("gs_probe_flowsig_step", &[], ""),
@@ -696,9 +661,7 @@ pub const UNPROBED: &[(&str, &str)] = &[
     ("flowsig::expect", "const arithmetic"),
     ("flowsig::seal", "const arithmetic"),
     ("gsbool::seal", "const arithmetic"),
-    ("flow::seal", "const arithmetic"),
     // a single SecU32::set (gs_probe_secu32_set)
-    ("flow::begin", "one SecU32::set"),
     ("flow::reset", "one SecU32::set"),
     // One SecU32::inc. A wrapper for it is the same machine code as
     // gs_probe_secu32_inc, and the compiler then merges the two symbols.

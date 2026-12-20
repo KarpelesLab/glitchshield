@@ -1,7 +1,7 @@
 //! Secure enum constants.
 //!
-//! Use them for security state machines, switch case markers, function
-//! IDs, arm tokens and flow-signature step IDs:
+//! Use them for the states of a state machine and for the step
+//! identifiers of a flow signature:
 //!
 //! ```
 //! use glitchshield::consts::*;
@@ -107,13 +107,12 @@ pub const ALL_ENUMS: [u32; 32] = [
     ENUM_31,
 ];
 
-/// The crate's own non-enum constants: boolean encodings and incoherent
-/// markers.
-const RESERVED: [u32; 5] = [
+/// The crate's own non-enum constants: the boolean encodings and the
+/// start of a flow signature.
+const RESERVED: [u32; 4] = [
     crate::GsBool::TRUE.to_raw(),
     crate::GsBool::FALSE.to_raw(),
     crate::GsBool::UNKNOWN.to_raw(),
-    INCOH_SWITCH,
     FLOW_START,
 ];
 
@@ -174,11 +173,6 @@ pub const fn well_separated(values: &[u32]) -> bool {
 
 const _: () = assert!(well_separated(&ALL_ENUMS));
 
-// Internal incoherent markers: values a piece of protected state holds
-// while it means "nothing valid yet".
-
-/// "No switch case executed yet".
-pub(crate) const INCOH_SWITCH: u32 = 0x0C2E_0A7C;
 /// Where every flow signature starts.
 pub(crate) const FLOW_START: u32 = 0x2388_988C;
 
@@ -214,10 +208,10 @@ mod tests {
         let all = bools
             .iter()
             .chain(&ALL_ENUMS)
-            .chain(&[INCOH_SWITCH, FLOW_START])
+            .chain(&[FLOW_START])
             .copied()
             .collect::<std::vec::Vec<u32>>();
-        assert_eq!(all.len(), 37);
+        assert_eq!(all.len(), 36);
         assert_eq!(ALL_ENUMS[..16], ENUMS);
 
         for (i, a) in all.iter().enumerate() {
