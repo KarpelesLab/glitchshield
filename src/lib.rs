@@ -16,6 +16,7 @@ mod flowsig;
 mod gsbool;
 mod handler;
 mod jitter;
+mod secenum;
 mod secval;
 mod volatile;
 
@@ -33,6 +34,7 @@ pub use secval::{
     SecU8, SecU8Dual, SecU16, SecU16Dual, SecU32, SecU32Dual, SecU64, SecU64Dual, SecUsize,
     SecUsizeDual, range_check,
 };
+pub use secenum::{SecEnum, SecState};
 
 #[cfg(test)]
 pub(crate) mod testutil {
