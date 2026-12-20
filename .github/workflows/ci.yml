@@ -84,6 +84,8 @@ jobs:
         run: cargo test --lib --features link-handler
       - name: test (link-handler, release)
         run: cargo test --lib --features link-handler --release
+      - name: test (unwind)
+        run: cargo test --features unwind
 
   doc:
     name: rustdoc

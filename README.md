@@ -84,6 +84,9 @@ leave it, and each is a single point of failure again:
 * `GsBool == GsBool` is a plain comparison (use [`GsBool::equals`], or
   gate with `assert_true` / [`gs_if!`]);
 * [`GsBool::is_true`] returns a plain `bool`;
+* a plain `bool` entering the domain is one too: prefer comparisons that
+  already return a [`GsBool`], and at run time use `GsBool::from(b)`
+  (`GsBool::from_bool` is for constants);
 * `get()` on a secure value returns a plain integer (use `lt` / `le` /
   `eq_plain` / [`range_check`] and friends, which return a [`GsBool`]).
 
@@ -131,14 +134,27 @@ Two mutually exclusive ways to provide it:
   }
   ```
 
+## Cargo features
+
+Both are off by default and meant to be enabled by the application crate
+only.
+
+* `link-handler`: link-time glitch handler, see above.
+* `unwind`: for hosted builds with `panic = "unwind"` (links `std`). The
+  drop guards ([`CallGuard`], [`Counted`]) then skip their check while a
+  panic is unwinding, instead of triggering a second time. Without it they
+  always check, which is what an embedded `panic = "abort"` build wants.
+
 ## Evidence
 
-* **`asm-check/`** builds a probe of the public API for RV32 and Thumb at
-  several optimization levels and asserts, per function, a minimum number
-  of guard branches to the trigger path, of volatile loads and stores, and
-  the presence of both a constant and its complement where a check is
-  meant to be inverted. It fails when the optimizer folds a redundant
-  check.
+* **`asm-check/`** builds a probe of the whole public API for RV32 and
+  Thumb at several optimization levels and asserts, per function, a
+  minimum number of guard branches to the trigger path, of volatile loads
+  and stores, that the two passes of a check have different shapes, that
+  decisions are materialised without a branch, that the constant-time
+  loops do not branch on loaded data, and that no panic path is linked.
+  It fails when the optimizer folds a redundant check, and when a public
+  function has no probe.
 * **`campaign/`** runs the compiled RV32 firmware of an unprotected and a
   protected PIN check in a simulator and injects instruction skips,
   instruction bit-flips, register bit-flips and two-point skips at every
@@ -160,6 +176,8 @@ evidence, not a substitute for testing on your hardware.
 * `gs_ct_memcmp` is [`ct::eq`] on slices; slices of different lengths
   compare unequal.
 * Upstream's weak-symbol handler override is the `link-handler` feature.
+* One reason code is added to upstream's nine: [`Reason::State`], for
+  [`SecState`] violations.
 * Additions that upstream does not have (several come from its
   `SUGGESTIONS.md`): ordering comparisons, [`range_check`],
   plain-operand arithmetic, 64-bit and pointer-sized secure values, dual
