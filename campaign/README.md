@@ -104,12 +104,12 @@ reached anyway.
 
 | Scenario | Images | Attacker's inputs | Attack success | Library API in the protected image |
 |---|---|---|---|---|
-| PIN check | `pin_unprotected`, `pin_protected_basic`, `pin_protected`, `gsif_only` | five wrong PINs: last byte differs, first byte differs, one bit differs, all bytes differ (the complement), all zero | the device unlocks | `StepCounter`, `SecU32`, `ct::eq` / `ct::eq_distinct`, `gs_if!`, `assert_true` / `assert_false`, `FlowSig`, `CallStack` + armed token, `GsBool::seal` / `unseal` |
-| retry counter | `retry_unprotected`, `retry_protected` | the same five wrong PINs | the device unlocks, **or** it says "wrong PIN" while the stored counter is intact and was not decremented (a free guess) | `SecU32Dual`, `SecU32` (`dec`, `lt`, `eq_plain`), `ct::eq_u32`, `ct::eq_distinct`, `gs_if!`, `CallStack`, `FlowSig`, `unseal` |
-| state machine and command dispatch | `fsm_unprotected`, `fsm_protected` | two commands per run: LOGIN with a wrong PIN then EXPORT; EXPORT without a session then PING; PING, PING | a session opens or the secret is exported without the PIN (illegal transition), **or** the RESET handler runs although RESET was not sent (wrong handler) | `gs_enum!`, `SecState` (`transition`, `is`, `expect`, `verify`), `SecSwitch`, `ct::eq_distinct`, `gs_if!`, `unseal` |
-| bounds check | `bounds_unprotected`, `bounds_protected` | "write `len` bytes of `0x5A` at `offset`": one byte past the end, straddling the end, length 255, far past the end, a negative offset | a byte `0x5A` is written outside the 16-byte window | `SecUsize::in_range`, `range_check`, `gs_if!` |
-| loop integrity | `loop_unprotected`, `loop_protected` | two passwords | a key stretched with **fewer** than 12 rounds is published, **or** "wiped" is signalled while the key slot still holds a secret byte | `counted`, `StepCounter`, `CallStack` + `assert_ran`, `SecU32::is_zero` |
-| constant-time selection | `select_unprotected`, `select_protected` | three wrong tokens: last byte differs, one bit differs, all zero | a word of the real key or of the new session key is published (the wrong branch's data was selected) | `ct::eq_u32`, `ct::select_bytes`, `ct::cond_copy` |
+| PIN check | `pin_unprotected`, `pin_protected_basic`, `pin_protected`, `gsif_only` | five wrong PINs: last byte differs, first byte differs, one bit differs, all bytes differ (the complement), all zero | the device unlocks | `StepCounter`, `SecU32`, `ct::eq` / `SecBytes::eq`, `gs_if!`, `assert_true` / `assert_false`, `FlowSig` (`step`, `grant`, `verify` / `unseal`) |
+| retry counter | `retry_unprotected`, `retry_protected` | the same five wrong PINs | the device unlocks, **or** it says "wrong PIN" while the stored counter is intact and was not decremented (a free guess) | `SecU32` (`dec`, `lt`, `le`, `eq`), `SecBytes::eq`, `gs_if!`, `FlowSig` (`step`, `grant`, `unseal`) |
+| state machine and command dispatch | `fsm_unprotected`, `fsm_protected` | two commands per run: LOGIN with a wrong PIN then EXPORT; EXPORT without a session then PING; PING, PING | a session opens or the secret is exported without the PIN (illegal transition), **or** the RESET handler runs although RESET was not sent (wrong handler) | `gs_enum!`, `SecState` (`transition`, `is`, `record`, `verify`), `FlowSig` (the command as a step, `grant`, `unseal`), `SecBytes::eq`, `gs_if!` |
+| bounds check | `bounds_unprotected`, `bounds_protected` | "write `len` bytes of `0x5A` at `offset`": one byte past the end, straddling the end, length 255, far past the end, a negative offset | a byte `0x5A` is written outside the 16-byte window | `SecUsize::in_range`, `gs_if!` |
+| loop integrity | `loop_unprotected`, `loop_protected` | two passwords | a key stretched with **fewer** than 12 rounds is published, **or** "wiped" is signalled while the key slot still holds a secret byte | `counted_fold`, `StepCounter`, `FlowSig` (`step`, `grant`, `verify`, `unseal`), `SecU32::eq` |
+| constant-time selection | `select_unprotected`, `select_protected` | three wrong tokens: last byte differs, one bit differs, all zero | a word of the real key or of the new session key is published (the wrong branch's data was selected) | `SecBytes::eq_bytes`, `ct::select_bytes`, `ct::cond_copy` |
 
 Three images are not twins:
 
@@ -118,14 +118,15 @@ Three images are not twins:
   the README's quick start would (`ct::eq`, `gs_if!` on the `GsBool`,
   `assert_true`, the shared `unlock()` helper with its hard-coded command
   word). `pin_protected` adds the two usage patterns that the library
-  documents for this (the reference in a `SecBytes`, and the command sealed under the
-  decision with `GsBool::seal` / `unseal`). The difference between their
-  lines is what those patterns buy. Both are gated.
+  documents for this (the reference in a `SecBytes`, and the command
+  sealed under the path with `FlowSig::seal` / `unseal`). The difference
+  between their lines is what those patterns buy. Both are gated.
 * `gsif_only` is `gs_if!` alone on a compare of two plain integers, to
   measure that one primitive in isolation. Reported, not gated.
-* In `fsm_protected`, `RESET` is deliberately guarded by `SecSwitch`
-  alone, used exactly as its documentation shows (`case` in the arm,
-  `end` after the `match`), so that the scenario measures it.
+* In `fsm_protected`, nothing but the command recorded in the `FlowSig`
+  before the `match` stands between another command and the `RESET`
+  handler, so that the scenario measures that use of the signature by
+  itself.
 
 ### What a run does with a scenario
 
@@ -237,17 +238,17 @@ Single faults (a + c), **what the gate looks at**:
 | image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
 |----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
 | pin_unprotected      |      814 |       41 |       41 |       41 |       90 |       57 |       41 |       93 |
-| pin_protected_basic  |       17 |       21 |       19 |       19 |       23 |       20 |       19 |        2 |
-| pin_protected        |       16 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| pin_protected_basic  |       29 |       11 |       10 |       10 |       12 |       10 |       11 |        3 |
+| pin_protected        |       15 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | gsif_only            |       66 |        4 |        5 |        5 |        4 |        5 |        3 |        3 |
 | retry_unprotected    |      202 |       99 |       98 |       98 |       95 |       67 |       98 |       94 |
-| retry_protected      |       16 |        0 |        0 |        0 |        0 |        6 |        0 |        0 |
+| retry_protected      |       15 |        0 |        0 |        0 |        0 |        0 |        2 |        0 |
 | fsm_unprotected      |      262 |       52 |       52 |       35 |       61 |       53 |       35 |       44 |
-| fsm_protected        |       15 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| fsm_protected        |       14 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | bounds_unprotected   |       76 |       57 |       57 |       57 |       43 |       42 |       57 |       43 |
 | bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | loop_unprotected     |     4073 |      114 |       71 |       71 |      267 |      408 |       71 |      232 |
-| loop_protected       |       59 |        0 |        0 |        0 |        8 |        8 |       12 |        0 |
+| loop_protected       |       54 |        0 |       12 |       12 |        0 |        1 |       12 |        0 |
 | select_unprotected   |      109 |       32 |       33 |       33 |       34 |       35 |       34 |       36 |
 | select_protected     |       15 |        0 |        0 |        0 |        2 |        2 |        0 |        0 |
 
@@ -256,17 +257,17 @@ Of which model a, one skipped instruction:
 | image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
 |----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
 | pin_unprotected      |       54 |        6 |        6 |        6 |       12 |        4 |        6 |        9 |
-| pin_protected_basic  |        1 |        1 |        1 |        1 |        2 |        1 |        1 |        0 |
+| pin_protected_basic  |        2 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | pin_protected        |        2 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | gsif_only            |        5 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | retry_unprotected    |       17 |        9 |        9 |        9 |        9 |        5 |        9 |        9 |
-| retry_protected      |        2 |        0 |        0 |        0 |        0 |        1 |        0 |        0 |
+| retry_protected      |        2 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | fsm_unprotected      |       23 |        5 |        5 |        5 |        6 |        5 |        5 |        5 |
 | fsm_protected        |        2 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | bounds_unprotected   |        6 |        4 |        4 |        4 |        4 |        4 |        4 |        4 |
 | bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | loop_unprotected     |      320 |       21 |       10 |       10 |       40 |       55 |       10 |       28 |
-| loop_protected       |       15 |        0 |        0 |        0 |        1 |        1 |        0 |        0 |
+| loop_protected       |       13 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | select_unprotected   |        8 |        3 |        3 |        3 |        3 |        3 |        3 |        3 |
 | select_protected     |        1 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 
@@ -275,17 +276,17 @@ Model b, two consecutive instructions skipped:
 | image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
 |----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
 | pin_unprotected      |       74 |        5 |        5 |        5 |       17 |        8 |        5 |       14 |
-| pin_protected_basic  |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| pin_protected_basic  |        1 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | pin_protected        |        2 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | gsif_only            |        5 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | retry_unprotected    |       20 |       11 |       11 |       11 |       11 |        7 |       11 |       11 |
-| retry_protected      |        2 |        0 |        0 |        0 |        0 |        1 |        0 |        0 |
+| retry_protected      |        2 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | fsm_unprotected      |       23 |        5 |        5 |        4 |        6 |        3 |        4 |        4 |
 | fsm_protected        |        2 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | bounds_unprotected   |        6 |        5 |        5 |        5 |        5 |        5 |        5 |        5 |
 | bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | loop_unprotected     |      381 |       21 |       10 |       10 |       39 |       62 |       10 |       16 |
-| loop_protected       |       12 |        0 |        0 |        0 |        2 |        2 |        0 |        0 |
+| loop_protected       |       12 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | select_unprotected   |        9 |        5 |        5 |        5 |        5 |        5 |        5 |        5 |
 | select_protected     |        1 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 
@@ -293,18 +294,18 @@ Model d, one register bit flipped:
 
 | image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
 |----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
-| pin_unprotected      |     5251 |      395 |      416 |      416 |      202 |       98 |      416 |      265 |
-| pin_protected_basic  |      66* |      501 |      475 |      475 |     279* |     226* |      204 |     188* |
-| pin_protected        |       0* |        0 |        0 |        0 |       0* |       0* |        0 |        0 |
+| pin_unprotected      |     5249 |      395 |      416 |      416 |      202 |       98 |      416 |      265 |
+| pin_protected_basic  |     104* |      491 |      442 |      442 |      523 |      456 |      208 |      296 |
+| pin_protected        |       0* |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | gsif_only            |      148 |       43 |       37 |       37 |       20 |       22 |       37 |       18 |
 | retry_unprotected    |      971 |      600 |      572 |      572 |      574 |      451 |      572 |      600 |
-| retry_protected      |       0* |       0* |       0* |       0* |       0* |       5* |       0* |       0* |
+| retry_protected      |       3* |       0* |       0* |       3* |       0* |       0* |        0 |       0* |
 | fsm_unprotected      |      644 |      260 |      294 |      195 |      260 |      264 |      195 |      192 |
-| fsm_protected        |       0* |       0* |     164* |     164* |       0* |       0* |       50 |     257* |
+| fsm_protected        |       0* |        0 |        0 |        0 |        0 |       0* |        0 |        0 |
 | bounds_unprotected   |      287 |      360 |      360 |      360 |      309 |      309 |      360 |      309 |
 | bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | loop_unprotected     |   13083* |      225 |        0 |        0 |      574 |      827 |        0 |      248 |
-| loop_protected       |       8* |       0* |       0* |       0* |       0* |       0* |       0* |       0* |
+| loop_protected       |       0* |       0* |       0* |       0* |       0* |       0* |        0 |       0* |
 | select_unprotected   |      760 |      254 |      267 |      267 |      258 |      285 |      265 |      257 |
 | select_protected     |      11* |       37 |        2 |        2 |       74 |       95 |       54 |        9 |
 
@@ -313,18 +314,18 @@ every pair that contains an instruction whose skip succeeds alone):
 
 | image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
 |----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
-| pin_unprotected      |    21846 |      140 |      134 |      134 |      473 |      200 |      134 |      435 |
-| pin_protected_basic  |     282* |      475 |      448 |      448 |     1699 |     485* |      360 |       26 |
-| pin_protected        |     543* |       14 |       14 |       14 |       16 |       19 |       14 |       13 |
+| pin_unprotected      |    21828 |      140 |      134 |      134 |      473 |      200 |      134 |      435 |
+| pin_protected_basic  |     689* |       32 |       46 |       46 |       23 |       29 |       32 |       31 |
+| pin_protected        |     698* |       14 |       11 |       11 |       20 |       17 |       15 |       16 |
 | gsif_only            |     1569 |       13 |        9 |        9 |        8 |        8 |        7 |        8 |
 | retry_unprotected    |     5044 |      320 |      311 |      311 |      434 |      276 |      311 |      433 |
-| retry_protected      |     235* |      18* |      10* |      10* |      14* |     378* |      10* |       5* |
+| retry_protected      |     406* |       37 |       35 |       35 |       37 |       66 |       19 |       17 |
 | fsm_unprotected      |     7444 |      206 |      197 |      184 |      313 |      320 |      184 |      253 |
-| fsm_protected        |     561* |        9 |        9 |        9 |        9 |       3* |        9 |        9 |
+| fsm_protected        |     624* |        9 |        9 |        9 |        9 |        9 |        9 |        9 |
 | bounds_unprotected   |      270 |       85 |       85 |       85 |      100 |      115 |       85 |      100 |
-| bounds_protected     |        2 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| bounds_protected     |       16 |        1 |        1 |        1 |        0 |        0 |        1 |        1 |
 | loop_unprotected     |  190935* |     2694 |     1334 |     1334 |     6699 |    11153 |     1334 |     3900 |
-| loop_protected       |    4436* |     245* |      92* |      92* |     682* |     580* |      181 |      94* |
+| loop_protected       |    5569* |      628 |      188 |      188 |      620 |     359* |      183 |      182 |
 | select_unprotected   |     4059 |      146 |      197 |      197 |      228 |      327 |      198 |      228 |
 | select_protected     |     299* |        5 |       10 |       10 |        8 |       12 |       13 |        8 |
 
@@ -332,41 +333,36 @@ every pair that contains an instruction whose skip succeeds alone):
 
 Optimized configurations; opt-level 0 is not a protected configuration
 (see the crate documentation): nothing is inlined there, operands go
-through single stack slots, and it is where the library now has the
-fewest second chances. The runner prints every site.
+through single stack slots, and it is where the library has the fewest
+second chances. The runner prints every site.
 
-**`pin_protected_basic` (19 to 23; 2 at `s+lto`): the documented cost of
+**`pin_protected_basic` (10 to 12; 3 at `s+lto`): the documented cost of
 the basic pattern.** This image compares with plain `ct::eq` on a
-reference in flash and hard-codes the command word. Nearly all of its
-faults need the all-zero candidate and hit the two instructions that
-build the address of the reference in the caller (`lui` / `addi`): the
-pointer then designates other memory, which reads as zero here, and zero
-equals zero. `ct::eq` cannot see that it was given another operand. The
-rest are the length constant of the same call (2 to 3 sites in `ct::eq`),
-and, at `s`, a skipped `auipc` of a call (`Permit::step`) and one call
-target bit flip. `pin_protected` is the same check with the reference in
-a `SecBytes` and the command sealed under the decision: 0 in every
-optimized configuration. The difference between the two lines is what
-those two patterns buy.
+reference in flash, checks its flow signature and then calls an unlock
+routine with a hard-coded command word. Its faults need the all-zero
+candidate and hit the two instructions that build the address of the
+reference in the caller (`lui` / `addi`): the pointer then designates
+other memory, which reads as zero here, and zero equals zero. `ct::eq`
+cannot see that it was given another operand. The rest are a few
+sites on the constants and the loop of `ct::eq` itself.
+`pin_protected` is the same check with the reference in a `SecBytes`
+and the command sealed under the path: 0 in every optimized
+configuration. The difference between the two lines is what those two
+patterns buy.
 
-**`retry_protected` at `z` (6): a skipped `auipc` of a call.** `auipc ra`
-followed by `jalr` is how RV32 calls a function out of range of `jal`.
-Skipping the `auipc` (or sending its result to another register, 4 bit
-flips) makes the `jalr` use the old `ra`: execution continues somewhere
-else in the caller with a consistent stack. Here that lands after the
-attempt was counted. One more site is a bit flip in the offset of a
-`jalr`. These are jumps to a valid place of the program: checks on values
-do not see them, and the flow signature of this image does not cover that
-stretch.
+**`loop_protected` at `2`, `3`, `3+lto` (12 each): one instruction of the
+round.** A bit flip turns the `xor` of the inlined stretch round into a
+compressed conditional branch that lands behind the comparison of the
+two copies of the state, at 12 points in time (the 12 rounds). The fold,
+its count and its two copies are intact; the fault is a jump out of
+them. At `z` (1): the address of the read-back value in transit to its
+comparison (`c.add a0, zero, sp` with another source register).
 
-**`loop_protected` at `s`, `z` (8 each): the result in transit.** After
-the loop, the stretched key is in a callee-saved register of the caller
-while `CallStack::pop` runs; the skip or flip of one `c.sw s1, 20(sp)` in
-the prologue of `pop` makes its epilogue restore another word into that
-register. The fold itself, its count and its two copies are intact. At
-`3+lto` (12): one instruction of the round becomes a conditional branch
-that lands behind the comparison of the two copies, at 12 points in
-time. Both are faults on the code around the loop, not on the loop.
+**`retry_protected` at `3+lto` (2).** In the routine that checks, before
+the "wrong PIN" verdict, that the stored counter went down: two
+instructions that a flip turns into a compressed conditional branch to
+another place of the image. The run ends with the verdict and a stored
+counter that was not decremented.
 
 **`select_protected` at `s`, `z` (2 each).** One bit flip in the `addi`
 that builds the address of the decoy in the caller (the decoy pointer
@@ -374,13 +370,6 @@ then designates the secret: the library is handed the same source twice
 at a distance it does not test), and one artefact of this firmware: the
 store of a byte of the stored PIN in `main`, before any library code
 runs.
-
-**What is no longer there**, because the pattern or the primitive
-changed (see "How the library got here"): the shared loop bound of
-`counted_fold` (97 / 83 / 86 at `1` / `s` / `z`), the reference pointer
-of the PIN images, the residuals of `SecSwitch` in `fsm_protected`, the
-masks and operands of the selection functions (16 to 25 per
-configuration).
 
 ### How the library got here
 
@@ -436,16 +425,54 @@ caller-saved registers between a check and its use), and the handful of
 layout-dependent sites listed above. `pin_protected_basic` moved by a few
 sites in both directions.
 
+### The simplification pass
+
+After the ablation above, the API itself was reduced: one way to do each
+job, and a mechanism kept only when what it closes is worth its cost
+and its concept. Each line is one commit, measured on both instruction
+sets before and after (single faults a + c over the optimized
+configurations; cost on Thumb at opt-levels `3` / `s`, on the image
+that used the mechanism):
+
+| removed | single faults | cost | what replaces it |
+|---|---|---|---|
+| `CallStack`, `CallGuard` (shadow call stack, armed token) | `pin`, `retry`: none. `loop_protected` RV32 `1` / `2` / `3`: +8 / +12 / +12 (the classes it already had at `s`, `z`, `3+lto`) | `pin_protected` cycles 1715 -> 757 / 2514 -> 981, stack 344 -> 144 / 448 -> 136 | the flow signature: a callee records its step |
+| `Permit` as a second type next to `FlowSig`; start values, `suspend` / `resume`, spending | `retry` RV32 `z` 3 -> 0, `loop` RV32 `1` / `s` / `z` 8 -> 0; `pin_protected_basic` +1 to +4 in five cells, down in seven | `pin_protected` cycles 757 -> 708 / 981 -> 905 | `FlowSig`: `step`, `grant`, `verify`, `seal` / `unseal` |
+| `SecSwitch` | `fsm_protected` Thumb `1` / `2` / `3`: +2 each, gone with the next line | `fsm_protected` cycles 2011 -> 1782 / 2257 -> 2051 | the selector as a step of the signature, each arm unseals |
+| `GsBool::seal` / `unseal` | `fsm_protected` Thumb 2 / 2 / 2 -> 0; model d on RV32 12 to 38 -> 0 | `fsm_protected` cycles 1782 -> 1716 / 2051 -> 2029 | `FlowSig::grant`, and `SecState::record` for a state |
+| `counted`, `Counted`, `Tracked`, the `unwind` feature | `loop_protected` RV32 `z`: +1 | `loop_protected` text 1272 -> 1084 / 1248 -> 956, cycles 2101 -> 1911 / 2767 -> 2562 | `StepCounter` (`new`, `next`, `verify`), `counted_fold` |
+| the `*Dual` types (two copies of a value) | `retry_protected` RV32 `3+lto`: +2 | `retry_protected` text 2116 -> 1684 / 1990 -> 1634, cycles 3269 -> 1964 / 3715 -> 2202 | `SecU32` |
+| `SecU8`, `SecU16` | not used by an image | | `SecU32` |
+| the `*_plain` twins, `neq`, `is_zero`, `range_check`, `in_range_sec`, value-returning arithmetic, shifts | `retry_protected` Thumb `1` / `2`: +1 each (a call offset); `pin_protected_basic` -1 to -3 in six cells, +1 in one | text +90 to +260 bytes at `3` (the generic methods are inlined more), unchanged at `s`, `bounds_protected` -220 bytes; cycles 0 to -5 % | one operand form (`impl SecOperand`): `eq`, `lt`, `le`, `gt`, `ge`, `in_range`, `+=`-style operators |
+| `ct::eq_u32` / `eq_u64` / `select_u32` / `select_u64`, `Jitter`, `GsBool::xor` / `equals` / `*_with` / `is_false`, five `SecState` methods | not used by an image | | |
+
+The seven protected images together, before and after the pass: on
+Thumb, text 12 632 -> 10 284 bytes at `3` and 13 400 -> 8 032 at `s`,
+stack high-water marks 1 792 -> 968 and 2 176 -> 880 bytes, cycles
+15 504 -> 9 614 and 19 692 -> 11 365; on RV32, executed instructions
+8 974 -> 5 648 and 11 078 -> 6 385. Single faults over the seven
+optimized configurations: RV32 161 -> 110 (124 -> 67 of them on
+`pin_protected_basic`), Thumb 70 -> 69 (57 -> 60 on
+`pin_protected_basic`).
+
+Where resistance went down, knowingly: `loop_protected` on RV32 at `2`
+and `3` (0 -> 12: the round instruction described above, which the
+shadow call stack happened to displace), `retry_protected` at RV32
+`3+lto` (0 -> 2) and Thumb `1` / `2` (0 -> 1), `pin_protected_basic` on
+Thumb at `s` and `z` (9 -> 14, 12 -> 18). What went up elsewhere is
+layout: the same classes at other addresses.
+
 ### The other models
 
-Model b (two consecutive skips) is at 0 to 2 on the protected images in
-the optimized configurations. Models d and e are sampled on the larger
-images. Register flips succeed mostly on a pointer or a return address
-that is live across a call: several hundred on `pin_protected_basic`
-(the reference pointer again), up to 257 on `fsm_protected` and 95 on
-`select_protected` in some configurations, 0 to 5 on the others. Pairs
-of skips are dominated by pairs that contain a skip succeeding alone
-(the runner says how many need both).
+Model b (two consecutive skips) is at 0 on the protected images in the
+optimized configurations on RV32. Models d and e are sampled on the larger
+images. Register flips succeed mostly on a pointer that is live across a
+call: several hundred on `pin_protected_basic` (the reference pointer
+again), up to 95 on `select_protected`, 0 to 3 on the others. No single
+skip succeeds on a protected image in the optimized configurations on
+RV32, so every successful pair of skips there needs both: 0 to 66 pairs
+per configuration on six of the images, 180 to 630 on `loop_protected`
+(the runner lists the sites).
 No image is at zero on all models in all configurations, and none is
 claimed to be.
 
@@ -610,17 +637,17 @@ Single faults (a + c), **what the gate looks at**:
 | image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
 |----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
 | pin_unprotected      |      824 |       74 |       74 |       74 |       85 |      107 |       74 |      117 |
-| pin_protected_basic  |       15 |       12 |        8 |        8 |        9 |       12 |        1 |        7 |
-| pin_protected        |       18 |        0 |        0 |        0 |        1 |        1 |        0 |        0 |
+| pin_protected_basic  |       20 |       10 |        8 |        8 |       14 |       18 |        0 |        2 |
+| pin_protected        |       18 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | gsif_only            |       59 |       10 |       11 |       11 |        6 |       10 |       11 |        6 |
 | retry_unprotected    |      223 |      123 |      124 |      124 |      124 |      120 |      124 |      124 |
-| retry_protected      |       20 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| retry_protected      |       18 |        1 |        1 |        0 |        0 |        0 |        0 |        0 |
 | fsm_unprotected      |      220 |      104 |       97 |       85 |      105 |       97 |       85 |      102 |
-| fsm_protected        |       19 |        3 |        0 |        0 |        0 |        1 |        0 |        0 |
+| fsm_protected        |       19 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | bounds_unprotected   |       64 |       49 |       49 |       49 |       53 |       52 |       49 |       53 |
 | bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
-| loop_unprotected     |     3418 |      169 |       80 |       80 |      261 |      491 |       80 |      246 |
-| loop_protected       |       53 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| loop_unprotected     |     3418 |      169 |       80 |       80 |      261 |      492 |       80 |      246 |
+| loop_protected       |       47 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | select_unprotected   |      137 |       59 |       64 |       64 |       60 |       59 |       64 |       60 |
 | select_protected     |        0 |        2 |        2 |        2 |        1 |        0 |        0 |        0 |
 
@@ -639,7 +666,7 @@ Of which model a, one skipped instruction:
 | bounds_unprotected   |        4 |        5 |        5 |        5 |        5 |        5 |        5 |        5 |
 | bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | loop_unprotected     |      285 |       34 |       11 |       11 |       42 |       48 |       11 |       30 |
-| loop_protected       |       14 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| loop_protected       |       13 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | select_unprotected   |       11 |        4 |        4 |        4 |        3 |        3 |        4 |        3 |
 | select_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 
@@ -648,7 +675,7 @@ Model b, two consecutive instructions skipped:
 | image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
 |----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
 | pin_unprotected      |       81 |       10 |       10 |       10 |       16 |       13 |       10 |       14 |
-| pin_protected_basic  |        0 |        0 |        1 |        1 |        0 |        0 |        0 |        0 |
+| pin_protected_basic  |        1 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | pin_protected        |        2 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | gsif_only            |        4 |        1 |        1 |        1 |        0 |        1 |        1 |        0 |
 | retry_unprotected    |       23 |       12 |       12 |       12 |       12 |       11 |       12 |       12 |
@@ -667,17 +694,17 @@ Model d, one register bit flipped or flag:
 | image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
 |----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
 | pin_unprotected      |     4579 |      619 |      618 |      618 |      916 |      193 |      618 |      191 |
-| pin_protected_basic  |      85* |       95 |      114 |      105 |      246 |       88 |       15 |       36 |
+| pin_protected_basic  |     143* |       65 |       97 |       98 |      252 |       83 |       16 |       29 |
 | pin_protected        |       0* |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | gsif_only            |      118 |       15 |       15 |       15 |        6 |        9 |       18 |        6 |
-| retry_unprotected    |      922 |     1205 |     1206 |     1206 |     1204 |     1214 |     1206 |     1204 |
-| retry_protected      |       0* |       0* |        0 |        0 |       0* |       0* |        0 |       0* |
+| retry_unprotected    |      922 |     1205 |     1206 |     1206 |     1204 |     1203 |     1206 |     1204 |
+| retry_protected      |       0* |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | fsm_unprotected      |      610 |      296 |      191 |      144 |      466 |      157 |      144 |      445 |
-| fsm_protected        |      19* |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| fsm_protected        |       0* |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | bounds_unprotected   |      233 |      213 |      213 |      213 |      212 |      212 |      213 |      212 |
 | bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | loop_unprotected     |    23719 |       84 |       64 |       64 |      723 |      756 |       64 |      438 |
-| loop_protected       |       0* |        0 |        0 |        0 |       0* |       0* |        0 |        0 |
+| loop_protected       |       0* |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
 | select_unprotected   |      892 |      275 |      304 |      304 |      299 |      364 |      304 |      299 |
 | select_protected     |      19* |        2 |       10 |       10 |       51 |       35 |        2 |        1 |
 
@@ -687,17 +714,17 @@ every pair that contains an instruction whose skip succeeds alone):
 | image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
 |----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
 | pin_unprotected      |    25724 |      219 |      201 |      201 |      489 |      544 |      201 |      550 |
-| pin_protected_basic  |     342* |      426 |      405 |      405 |       17 |       13 |        5 |        3 |
-| pin_protected        |     588* |        6 |        8 |        8 |        6 |        8 |        8 |        6 |
+| pin_protected_basic  |     468* |      227 |      215 |      215 |       17 |       13 |        4 |        3 |
+| pin_protected        |     719* |        6 |        6 |        6 |        6 |        6 |        6 |        6 |
 | gsif_only            |     1844 |       43 |       39 |       39 |       10 |       63 |       39 |       10 |
 | retry_unprotected    |     6821 |      434 |      410 |      410 |      644 |      690 |      410 |      644 |
-| retry_protected      |     246* |       8* |       4* |       4* |       4* |       4* |       5* |       3* |
+| retry_protected      |     448* |       31 |       28 |       20 |       25 |       29 |       12 |       13 |
 | fsm_unprotected      |     6555 |      270 |      310 |      281 |      370 |      482 |      281 |      392 |
-| fsm_protected        |     615* |        2 |        2 |        2 |        3 |       2* |        2 |        3 |
+| fsm_protected        |     640* |        2 |        2 |        2 |        3 |        3 |        2 |        3 |
 | bounds_unprotected   |      206 |      123 |      123 |      123 |      122 |      148 |      123 |      122 |
-| bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
-| loop_unprotected     |  177784* |     4007 |     1450 |     1450 |     6446 |    10474 |     1450 |     4160 |
-| loop_protected       |    4440* |     273* |     127* |     127* |     235* |     213* |      265 |      90* |
+| bounds_protected     |        8 |        2 |        1 |        1 |        2 |        2 |        1 |        1 |
+| loop_unprotected     |  177784* |     4007 |     1450 |     1450 |     6446 |    10467 |     1450 |     4160 |
+| loop_protected       |    5954* |      665 |      271 |      271 |      668 |     476* |      288 |      249 |
 | select_unprotected   |     5967 |      196 |      248 |      248 |      242 |      362 |      248 |      242 |
 | select_protected     |       1* |        2 |        4 |        4 |        0 |       20 |        2 |        0 |
 
@@ -705,43 +732,30 @@ every pair that contains an instruction whose skip succeeds alone):
 
 Optimized configurations.
 
-**`pin_protected_basic` (1 to 12).** The basic pattern again: plain
+**`pin_protected_basic` (0 to 18).** The basic pattern again: plain
 `ct::eq` with operands that go through the caller's registers and a few
 stack slots of `ct::eq` itself (a spilled pointer or length reloaded from
-the wrong slot compares the candidate with itself or over zero bytes: 3
-to 5 sites), the length constant in the caller (`movs r1, #4`), and one
-or two artefacts of this firmware (a byte of the stored PIN or of the
-input in `main`). `pin_protected` does not have them.
+the wrong slot compares the candidate with itself or over zero bytes),
+the length constant in the caller (`movs r1, #4`), and one or two
+artefacts of this firmware (a byte of the stored PIN or of the input in
+`main`). `pin_protected` does not have them: 0 in every optimized
+configuration.
 
-**`pin_protected` at `s`, `z` (1 each).** One bit flip turns
-`ldr r1, [sp, #0x14]` in the caller into an instruction that leaves the
-address of the reference in the register of the candidate: the reference
-is compared with itself. `SecBytes::eq` refuses that, `eq_bytes` on a
-slice cannot. A coincidence of this layout; it was not there before the
-stack frames shrank.
-
-**`fsm_protected` at `1` (3) and `z` (1): corrupted call targets.** A bit
-flip in the offset of a `bl` sends the call into another function, with
-arguments that happen to pass there. Nothing in a called function can
-tell that another one was meant.
+**`retry_protected` at `1`, `2` (1 each): a corrupted call target.** A
+bit flip in the offset of a `bl` in the routine that checks the PIN
+sends the call into another function; the run ends with the verdict
+and a stored counter that was not decremented. Nothing in a called
+function can tell that another one was meant.
 
 **`select_protected` (2 at `1` / `2` / `3`, 1 at `s`).** The literal load
 of the decoy address in the caller (as on RV32), and at `1` to `3` one
 store of a source pointer to its stack slot inside `ct::select_bytes`
 that a flip sends to the slot of the other source.
 
-**`loop_protected` and `retry_protected`: 0 in every optimized
-configuration** (from up to 18 and 7). Model b on `loop_protected` is not
-at 0 (11 at `1`, `s`, `z`): skipping the loop's back-edge together with
-the load of the expected count that follows it passes, at 11 points in
-time.
-
-The Thumb-specific classes of the previous measurement (one constant
-pool entry for both domains of a decision, one register for the loop
-bound and the expected count, compare-and-branch materialization of
-masks) are closed by the value barrier and by `counted_fold`'s own
-constant; the sum over the optimized configurations went from 175 to 70
-single faults, 57 of them on `pin_protected_basic`.
+**`fsm_protected` and `loop_protected`: 0 in every optimized
+configuration.** Model b on `loop_protected` is not at 0 (11 at `1`,
+`s`, `z`): skipping the loop's back-edge together with the load of the
+expected count that follows it passes, at 11 points in time.
 
 ## Cost
 
@@ -905,16 +919,12 @@ above, in the same commit.
   byte for byte what `llvm-size -A` (LLVM 22) prints. The function sizes
   of an image add up to its `.text` exactly on RV32, and to 0 to 4 bytes
   less on Thumb (alignment padding), in the 56 images of a quick run.
-* **Stack, by hand**: `bounds_protected` for Thumb at opt-level `s`,
-  honest input (16 bytes at offset 0), measured 120 bytes. The lowest
-  stack pointer is reached in `SecUsize::range_check`, called from
-  `secval::range_check`, from `bounds_protected::fill`, from `main`.
-  The prologues in the `llvm-objdump` listing: `main` `push {r7, lr}`
-  (8) and `sub sp, #0x18` (24); `fill` `push {r4-r7, lr}` (20) and
-  `sub sp, #4`; `secval::range_check` `push {r7, lr}` (8);
-  `SecUsize::range_check` `push {r4-r7, lr}` (20) and `sub sp, #0x24`
-  (36): 8 + 24 + 20 + 4 + 8 + 20 + 36 = 120. The other chains of that
-  run are shallower (`main` > `in_range` > `verify`: 112).
+* **Stack, by hand**: checked on an earlier version of
+  `bounds_protected` for Thumb at opt-level `s`, honest input (16 bytes
+  at offset 0), measured 120 bytes then: the sum of the `push` and
+  `sub sp` of the prologues along the deepest call chain in the
+  `llvm-objdump` listing (`main`, `fill`, the range check and its
+  helper: 8 + 24 + 20 + 4 + 8 + 20 + 36 = 120).
 
 ### Results (rustc 1.100.0, 2026-12, full run)
 
@@ -927,223 +937,222 @@ ones, in every configuration.
 
 Text + rodata, bytes:
 
-| image               |          0 |           1 |           2 |           3 |           s |           z |       3+lto |       s+lto |
-|---------------------|-----------:|------------:|------------:|------------:|------------:|------------:|------------:|------------:|
-| pin_unprotected     |       3580 |         140 |         136 |         136 |         148 |         152 |         136 |         144 |
-| pin_protected_basic | 3738 x1.04 | 2292 x16.37 | 2252 x16.56 | 2256 x16.59 | 2360 x15.95 | 2288 x15.05 | 1688 x12.41 | 2098 x14.57 |
-| pin_protected       | 3968 x1.11 | 1712 x12.23 | 1664 x12.24 | 1664 x12.24 | 2152 x14.54 | 2214 x14.57 | 1532 x11.26 | 1948 x13.53 |
-| gsif_only           |  944 x0.26 |   348 x2.49 |   320 x2.35 |   320 x2.35 |   340 x2.30 |   348 x2.29 |   316 x2.32 |   316 x2.19 |
-| retry_unprotected   |        570 |         160 |         156 |         156 |         164 |         178 |         156 |         164 |
-| retry_protected     | 5360 x9.40 | 2676 x16.73 | 2584 x16.56 | 2584 x16.56 | 3028 x18.46 | 3058 x17.18 | 2964 x19.00 | 2900 x17.68 |
-| fsm_unprotected     |        643 |         204 |         202 |         184 |         198 |         214 |         184 |         178 |
-| fsm_protected       | 3950 x6.14 |  1620 x7.94 |  1544 x7.64 |  1544 x8.39 |  1512 x7.64 |  1554 x7.26 |  1508 x8.20 |  1276 x7.17 |
-| bounds_unprotected  |        426 |         188 |         188 |         188 |         144 |         156 |         188 |         144 |
-| bounds_protected    | 1796 x4.22 |   980 x5.21 |   936 x4.98 |   936 x4.98 |   968 x6.72 |  1064 x6.82 |   816 x4.34 |   812 x5.64 |
-| loop_unprotected    |        548 |         196 |         336 |         336 |         148 |         168 |         336 |         136 |
-| loop_protected      | 3460 x6.31 |  1788 x9.12 |  1696 x5.05 |  1696 x5.05 | 2264 x15.30 | 2248 x13.38 |  1736 x5.17 | 2000 x14.71 |
-| select_unprotected  |       1206 |         216 |         236 |         236 |         240 |         250 |         236 |         240 |
-| select_protected    | 4076 x3.38 |  1616 x7.48 |  1952 x8.27 |  1952 x8.27 |  1116 x4.65 |  1184 x4.74 |  1456 x6.17 |   908 x3.78 |
+| image               |          0 |           1 |           2 |           3 |          s |          z |       3+lto |      s+lto |
+|---------------------|-----------:|------------:|------------:|------------:|-----------:|-----------:|------------:|-----------:|
+| pin_unprotected     |       3580 |         140 |         136 |         136 |        148 |        152 |         136 |        144 |
+| pin_protected_basic | 2410 x0.67 | 1728 x12.34 | 1756 x12.91 | 1768 x13.00 | 1192 x8.05 | 1152 x7.58 |  1168 x8.59 |  928 x6.44 |
+| pin_protected       | 3202 x0.89 |  1148 x8.20 |  1180 x8.68 |  1188 x8.74 | 1028 x6.95 | 1094 x7.20 |  1040 x7.65 |  862 x5.99 |
+| gsif_only           |  944 x0.26 |   348 x2.49 |   320 x2.35 |   320 x2.35 |  340 x2.30 |  348 x2.29 |   316 x2.32 |  316 x2.19 |
+| retry_unprotected   |        570 |         160 |         156 |         156 |        164 |        178 |         156 |        164 |
+| retry_protected     | 4076 x7.15 | 1804 x11.28 | 1856 x11.90 | 1940 x12.44 | 1624 x9.90 | 1642 x9.22 | 1848 x11.85 | 1488 x9.07 |
+| fsm_unprotected     |        643 |         204 |         202 |         184 |        198 |        214 |         184 |        178 |
+| fsm_protected       | 4032 x6.27 |  1526 x7.48 |  1544 x7.64 |  1544 x8.39 | 1380 x6.97 | 1418 x6.63 |  1440 x7.83 | 1180 x6.63 |
+| bounds_unprotected  |        426 |         188 |         188 |         188 |        144 |        156 |         188 |        144 |
+| bounds_protected    | 1546 x3.63 |   758 x4.03 |   716 x3.81 |   716 x3.81 |  744 x5.17 |  752 x4.82 |   636 x3.38 |  632 x4.39 |
+| loop_unprotected    |        548 |         196 |         336 |         336 |        148 |        168 |         336 |        136 |
+| loop_protected      | 1818 x3.32 |  1138 x5.81 |  1176 x3.50 |  1176 x3.50 |  948 x6.41 |  972 x5.79 |  1244 x3.70 |  828 x6.09 |
+| select_unprotected  |       1206 |         216 |         236 |         236 |        240 |        250 |         236 |        240 |
+| select_protected    | 4076 x3.38 |  1616 x7.48 |  1952 x8.27 |  1952 x8.27 | 1116 x4.65 | 1184 x4.74 |  1456 x6.17 |  908 x3.78 |
 
 Stack high-water mark, bytes:
 
-| image               |         0 |          1 |          2 |          3 |          s |          z |      3+lto |      s+lto |
-|---------------------|----------:|-----------:|-----------:|-----------:|-----------:|-----------:|-----------:|-----------:|
-| pin_unprotected     |       168 |         24 |         24 |         24 |         36 |         32 |         24 |         32 |
-| pin_protected_basic | 720 x4.29 | 312 x13.00 | 352 x14.67 | 352 x14.67 | 448 x12.44 | 464 x14.50 | 352 x14.67 | 480 x15.00 |
-| pin_protected       | 656 x3.90 | 312 x13.00 | 344 x14.33 | 344 x14.33 | 448 x12.44 | 432 x13.50 | 344 x14.33 | 456 x14.25 |
-| gsif_only           | 168 x1.00 |   40 x1.67 |   32 x1.33 |   32 x1.33 |   40 x1.11 |   40 x1.25 |   32 x1.33 |   32 x1.00 |
-| retry_unprotected   |       120 |         32 |         32 |         32 |         32 |         32 |         32 |         32 |
-| retry_protected     | 688 x5.73 | 368 x11.50 | 384 x12.00 | 384 x12.00 | 512 x16.00 | 440 x13.75 | 384 x12.00 | 512 x16.00 |
-| fsm_unprotected     |       136 |         24 |         24 |         24 |         24 |         32 |         24 |         24 |
-| fsm_protected       | 272 x2.00 |  136 x5.67 |  160 x6.67 |  160 x6.67 |  144 x6.00 |  144 x4.50 |  128 x5.33 |  168 x7.00 |
-| bounds_unprotected  |       120 |         28 |         28 |         28 |         24 |         24 |         28 |         24 |
-| bounds_protected    | 308 x2.57 |  104 x3.71 |  112 x4.00 |  112 x4.00 |  104 x4.33 |  188 x7.83 |  120 x4.29 |  120 x5.00 |
-| loop_unprotected    |        96 |         24 |         24 |         24 |         32 |         32 |         24 |         28 |
-| loop_protected      | 480 x5.00 | 280 x11.67 | 288 x12.00 | 288 x12.00 | 392 x12.25 | 416 x13.00 | 288 x12.00 | 400 x14.29 |
-| select_unprotected  |       208 |         32 |         32 |         32 |         40 |         48 |         32 |         40 |
-| select_protected    | 748 x3.60 |  152 x4.75 |  152 x4.75 |  152 x4.75 |  128 x3.20 |  120 x2.50 |  104 x3.25 |   88 x2.20 |
+| image               |         0 |         1 |         2 |         3 |         s |         z |     3+lto |     s+lto |
+|---------------------|----------:|----------:|----------:|----------:|----------:|----------:|----------:|----------:|
+| pin_unprotected     |       168 |        24 |        24 |        24 |        36 |        32 |        24 |        32 |
+| pin_protected_basic | 348 x2.07 | 152 x6.33 | 152 x6.33 | 152 x6.33 | 128 x3.56 | 120 x3.75 | 120 x5.00 | 136 x4.25 |
+| pin_protected       | 272 x1.62 | 128 x5.33 | 128 x5.33 | 128 x5.33 | 144 x4.00 | 136 x4.25 | 104 x4.33 | 128 x4.00 |
+| gsif_only           | 168 x1.00 |  40 x1.67 |  32 x1.33 |  32 x1.33 |  40 x1.11 |  40 x1.25 |  32 x1.33 |  32 x1.00 |
+| retry_unprotected   |       120 |        32 |        32 |        32 |        32 |        32 |        32 |        32 |
+| retry_protected     | 272 x2.27 | 152 x4.75 | 160 x5.00 | 160 x5.00 | 152 x4.75 | 152 x4.75 | 184 x5.75 | 184 x5.75 |
+| fsm_unprotected     |       136 |        24 |        24 |        24 |        24 |        32 |        24 |        24 |
+| fsm_protected       | 272 x2.00 | 120 x5.00 | 136 x5.67 | 136 x5.67 | 136 x5.67 | 128 x4.00 | 128 x5.33 | 152 x6.33 |
+| bounds_unprotected  |       120 |        28 |        28 |        28 |        24 |        24 |        28 |        24 |
+| bounds_protected    | 292 x2.43 |  96 x3.43 | 104 x3.71 | 104 x3.71 |  96 x4.00 |  96 x4.00 | 104 x3.71 | 104 x4.33 |
+| loop_unprotected    |        96 |        24 |        24 |        24 |        32 |        32 |        24 |        28 |
+| loop_protected      | 168 x1.75 | 120 x5.00 | 136 x5.67 | 136 x5.67 |  96 x3.00 |  96 x3.00 | 128 x5.33 | 112 x4.00 |
+| select_unprotected  |       208 |        32 |        32 |        32 |        40 |        48 |        32 |        40 |
+| select_protected    | 748 x3.60 | 152 x4.75 | 152 x4.75 | 152 x4.75 | 128 x3.20 | 120 x2.50 | 104 x3.25 |  88 x2.20 |
 
 Executed instructions:
 
-| image               |           0 |           1 |           2 |           3 |           s |           z |       3+lto |       s+lto |
-|---------------------|------------:|------------:|------------:|------------:|------------:|------------:|------------:|------------:|
-| pin_unprotected     |         757 |          52 |          50 |          50 |          87 |         109 |          50 |          87 |
-| pin_protected_basic |  4125 x5.45 | 1368 x26.31 | 1275 x25.50 | 1275 x25.50 | 1614 x18.55 | 1805 x16.56 |  975 x19.50 | 1302 x14.97 |
-| pin_protected       |  4404 x5.82 | 1033 x19.87 |  958 x19.16 |  958 x19.16 | 1365 x15.69 | 1555 x14.27 |  830 x16.60 | 1168 x13.43 |
-| gsif_only           |   526 x0.69 |    71 x1.37 |    65 x1.30 |    65 x1.30 |    86 x0.99 |   108 x0.99 |    65 x1.30 |    82 x0.94 |
-| retry_unprotected   |         473 |          60 |          58 |          58 |          77 |         102 |          58 |          77 |
-| retry_protected     | 7251 x15.33 | 2468 x41.13 | 2376 x40.97 | 2376 x40.97 | 2853 x37.05 | 3382 x33.16 | 2064 x35.59 | 2554 x33.17 |
-| fsm_unprotected     |         508 |          70 |          69 |          60 |          93 |         113 |          60 |          83 |
-| fsm_protected       |  4385 x8.63 | 1219 x17.41 | 1172 x16.99 | 1172 x19.53 | 1322 x14.22 | 1636 x14.48 | 1045 x17.42 | 1189 x14.33 |
-| bounds_unprotected  |        1016 |          87 |          87 |          87 |         110 |         146 |          87 |         110 |
-| bounds_protected    |  1954 x1.92 |   586 x6.74 |   571 x6.56 |   571 x6.56 |   581 x5.28 |   787 x5.39 |   440 x5.06 |   439 x3.99 |
-| loop_unprotected    |        1537 |         230 |         149 |         149 |         273 |         335 |         149 |         192 |
-| loop_protected      |  5039 x3.28 |  1936 x8.42 | 1645 x11.04 | 1645 x11.04 |  2191 x8.03 |  2494 x7.44 |  1336 x8.97 |  1648 x8.58 |
-| select_unprotected  |         755 |          77 |          94 |          94 |         112 |         169 |          94 |         112 |
-| select_protected    |  5761 x7.63 | 1006 x13.06 |   802 x8.53 |   802 x8.53 |   908 x8.11 |  1121 x6.63 |   584 x6.21 |   781 x6.97 |
+| image               |          0 |           1 |           2 |           3 |           s |           z |      3+lto |       s+lto |
+|---------------------|-----------:|------------:|------------:|------------:|------------:|------------:|-----------:|------------:|
+| pin_unprotected     |        757 |          52 |          50 |          50 |          87 |         109 |         50 |          87 |
+| pin_protected_basic | 2307 x3.05 |  698 x13.42 |  666 x13.32 |  665 x13.30 |   698 x8.02 |   728 x6.68 |  456 x9.12 |   544 x6.25 |
+| pin_protected       | 2683 x3.54 |   431 x8.29 |   407 x8.14 |   406 x8.12 |   514 x5.91 |   571 x5.24 |  361 x7.22 |   461 x5.30 |
+| gsif_only           |  526 x0.69 |    71 x1.37 |    65 x1.30 |    65 x1.30 |    86 x0.99 |   108 x0.99 |   65 x1.30 |    82 x0.94 |
+| retry_unprotected   |        473 |          60 |          58 |          58 |          77 |         102 |         58 |          77 |
+| retry_protected     | 4040 x8.54 | 1130 x18.83 | 1102 x19.00 | 1087 x18.74 | 1225 x15.91 | 1311 x12.85 | 959 x16.53 | 1087 x14.12 |
+| fsm_unprotected     |        508 |          70 |          69 |          60 |          93 |         113 |         60 |          83 |
+| fsm_protected       | 4083 x8.04 | 1036 x14.80 | 1002 x14.52 | 1002 x16.70 | 1165 x12.53 | 1214 x10.74 | 886 x14.77 | 1038 x12.51 |
+| bounds_unprotected  |       1016 |          87 |          87 |          87 |         110 |         146 |         87 |         110 |
+| bounds_protected    | 1926 x1.90 |   564 x6.48 |   550 x6.32 |   550 x6.32 |   559 x5.08 |   670 x4.59 |  436 x5.01 |   435 x3.95 |
+| loop_unprotected    |       1537 |         230 |         149 |         149 |         273 |         335 |        149 |         192 |
+| loop_protected      | 3335 x2.17 |  1271 x5.53 |  1085 x7.28 |  1085 x7.28 |  1331 x4.88 |  1491 x4.45 |  951 x6.38 |  1043 x5.43 |
+| select_unprotected  |        755 |          77 |          94 |          94 |         112 |         169 |         94 |         112 |
+| select_protected    | 5761 x7.63 | 1006 x13.06 |   802 x8.53 |   802 x8.53 |   908 x8.11 |  1121 x6.63 |  584 x6.21 |   781 x6.97 |
 
 Cortex-M0 cycles:
 
-| image               |            0 |           1 |           2 |           3 |           s |           z |       3+lto |       s+lto |
-|---------------------|-------------:|------------:|------------:|------------:|------------:|------------:|------------:|------------:|
-| pin_unprotected     |         1609 |          89 |          86 |          86 |         148 |         186 |          86 |         150 |
-| pin_protected_basic |   8594 x5.34 | 2519 x28.30 | 2286 x26.58 | 2286 x26.58 | 2994 x20.23 | 3705 x19.92 | 1629 x18.94 | 2231 x14.87 |
-| pin_protected       |   9100 x5.66 | 1904 x21.39 | 1715 x19.94 | 1715 x19.94 | 2514 x16.99 | 3142 x16.89 | 1379 x16.03 | 1994 x13.29 |
-| gsif_only           |   1076 x0.67 |   121 x1.36 |   103 x1.20 |   103 x1.20 |   147 x0.99 |   183 x0.98 |   103 x1.20 |   133 x0.89 |
-| retry_unprotected   |          977 |         104 |         101 |         101 |         128 |         176 |         101 |         128 |
-| retry_protected     | 15037 x15.39 | 4468 x42.96 | 4238 x41.96 | 4238 x41.96 | 5285 x41.29 | 7150 x40.62 | 3410 x33.76 | 4448 x34.75 |
-| fsm_unprotected     |         1049 |         124 |         122 |         105 |         154 |         202 |         105 |         141 |
-| fsm_protected       |   9100 x8.67 | 2120 x17.10 | 2011 x16.48 | 2011 x19.15 | 2257 x14.66 | 3273 x16.20 | 1717 x16.35 | 1952 x13.84 |
-| bounds_unprotected  |         2208 |         147 |         147 |         147 |         188 |         237 |         147 |         188 |
-| bounds_protected    |   4170 x1.89 |  1115 x7.59 |  1077 x7.33 |  1077 x7.33 |  1106 x5.88 |  1733 x7.31 |   701 x4.77 |   699 x3.72 |
-| loop_unprotected    |         3232 |         427 |         197 |         197 |         510 |         585 |         197 |         278 |
-| loop_protected      |  10620 x3.29 |  3701 x8.67 | 2916 x14.80 | 2916 x14.80 |  4173 x8.18 |  5170 x8.84 | 2146 x10.89 |  2725 x9.80 |
-| select_unprotected  |         1513 |         127 |         152 |         152 |         183 |         297 |         152 |         183 |
-| select_protected    |  12351 x8.16 | 1569 x12.35 |  1261 x8.30 |  1261 x8.30 |  1363 x7.45 |  1709 x5.75 |   881 x5.80 |  1173 x6.41 |
+| image               |           0 |           1 |           2 |           3 |           s |           z |       3+lto |       s+lto |
+|---------------------|------------:|------------:|------------:|------------:|------------:|------------:|------------:|------------:|
+| pin_unprotected     |        1609 |          89 |          86 |          86 |         148 |         186 |          86 |         150 |
+| pin_protected_basic |  4887 x3.04 | 1245 x13.99 | 1157 x13.45 | 1154 x13.42 |  1262 x8.53 |  1432 x7.70 |   740 x8.60 |   910 x6.07 |
+| pin_protected       |  5591 x3.47 |   760 x8.54 |   692 x8.05 |   689 x8.01 |   905 x6.11 |  1061 x5.70 |   567 x6.59 |   753 x5.02 |
+| gsif_only           |  1076 x0.67 |   121 x1.36 |   103 x1.20 |   103 x1.20 |   147 x0.99 |   183 x0.98 |   103 x1.20 |   133 x0.89 |
+| retry_unprotected   |         977 |         104 |         101 |         101 |         128 |         176 |         101 |         128 |
+| retry_protected     |  8443 x8.64 | 2023 x19.45 | 1944 x19.25 | 1887 x18.68 | 2202 x17.20 | 2639 x14.99 | 1551 x15.36 | 1816 x14.19 |
+| fsm_unprotected     |        1049 |         124 |         122 |         105 |         154 |         202 |         105 |         141 |
+| fsm_protected       |  8503 x8.11 | 1806 x14.56 | 1716 x14.07 | 1716 x16.34 | 2029 x13.18 | 2286 x11.32 | 1442 x13.73 | 1720 x12.20 |
+| bounds_unprotected  |        2208 |         147 |         147 |         147 |         188 |         237 |         147 |         188 |
+| bounds_protected    |  4102 x1.86 |  1065 x7.24 |  1028 x6.99 |  1028 x6.99 |  1056 x5.62 |  1458 x6.15 |   706 x4.80 |   704 x3.74 |
+| loop_unprotected    |        3232 |         427 |         197 |         197 |         510 |         585 |         197 |         278 |
+| loop_protected      |  7030 x2.18 |  2427 x5.68 |  1879 x9.54 |  1879 x9.54 |  2548 x5.00 |  3023 x5.17 |  1491 x7.57 |  1694 x6.09 |
+| select_unprotected  |        1513 |         127 |         152 |         152 |         183 |         297 |         152 |         183 |
+| select_protected    | 12351 x8.16 | 1569 x12.35 |  1261 x8.30 |  1261 x8.30 |  1363 x7.45 |  1709 x5.75 |   881 x5.80 |  1173 x6.41 |
 
 The library functions that are left as symbols, opt-level `s`, largest
 first (bytes of the largest copy; images that contain one):
 
-| function                                  | bytes | images |
-|-------------------------------------------|------:|-------:|
-| glitchshield::ct::select_bytes            |   284 |      1 |
-| glitchshield::ct::eq                      |   248 |      1 |
-| glitchshield::ct::cond_copy               |   244 |      1 |
-| glitchshield::secval::SecU32::range_check |   200 |      1 |
-| glitchshield::secval::SecUsize::in_range  |   196 |      1 |
-| glitchshield::ct::eq_u32                  |   116 |      1 |
-| glitchshield::secval::SecU32::eq_plain    |   116 |      5 |
-| glitchshield::secval::SecU32::eq          |   112 |      1 |
-| glitchshield::secval::SecU32::le_plain    |   112 |      1 |
-| glitchshield::secval::SecU32::lt          |   108 |      1 |
+| function                                                        | bytes | images |
+|-----------------------------------------------------------------|------:|-------:|
+| glitchshield::ct::select_bytes                                  |   284 |      1 |
+| glitchshield::ct::eq                                            |   248 |      1 |
+| glitchshield::ct::cond_copy                                     |   244 |      1 |
+| glitchshield::secval::SecUsize::in_range<usize, usize, usize>   |   200 |      1 |
+| glitchshield::secval::SecU32::eq<u32>                           |   116 |      5 |
+| glitchshield::secval::SecU32::le<u32>                           |   116 |      1 |
+| glitchshield::secval::SecU32::lt<&glitchshield::secval::SecU32> |   108 |      1 |
+| glitchshield::gsbool::GsBool::either                            |    96 |      1 |
+| glitchshield::handler::glitch_trigger                           |    92 |      8 |
+| <glitchshield::gsbool::GsBool as core::ops::bit::Not>::not      |    60 |      1 |
 
 and by executed instructions (the image and input where each costs
 most):
 
-| function                                   | calls | inclusive | exclusive | stack |               image |
-|--------------------------------------------|------:|----------:|----------:|------:|--------------------:|
-| glitchshield::secval::SecU32::eq_plain     |    18 |       846 |       846 |    24 |     retry_protected |
-| glitchshield::secval::SecU32Dual::eq_plain |     6 |       660 |        96 |    48 |     retry_protected |
-| glitchshield::ct::select_bytes             |     1 |       366 |       366 |    56 |    select_protected |
-| glitchshield::ct::cond_copy                |     1 |       278 |       278 |    56 |    select_protected |
-| glitchshield::callstack::CallStack::pop    |     2 |       260 |        64 |    48 | pin_protected_basic |
-| glitchshield::ct::eq                       |     1 |       221 |       221 |    56 | pin_protected_basic |
-| glitchshield::secval::SecU32Dual::verify   |    11 |       220 |       220 |     8 |     retry_protected |
-| glitchshield::permit::Permit::unseal       |     2 |       180 |        40 |    48 |     retry_protected |
-| glitchshield::flow::StepCounter::next      |    16 |       176 |       176 |     8 |      loop_protected |
-| glitchshield::secval::SecU32Dual::to_sec   |     6 |       174 |        54 |    24 |     retry_protected |
+| function                                                      | calls | inclusive | exclusive | stack |               image |
+|---------------------------------------------------------------|------:|----------:|----------:|------:|--------------------:|
+| glitchshield::secval::SecU32::eq<u32>                         |     8 |       376 |       376 |    24 |     retry_protected |
+| glitchshield::ct::select_bytes                                |     1 |       366 |       366 |    56 |    select_protected |
+| glitchshield::ct::cond_copy                                   |     1 |       278 |       278 |    56 |    select_protected |
+| glitchshield::ct::eq                                          |     1 |       221 |       221 |    56 | pin_protected_basic |
+| glitchshield::flow::StepCounter::next                         |    16 |       176 |       176 |     8 |      loop_protected |
+| glitchshield::secval::SecUsize::in_range<usize, usize, usize> |     2 |       172 |       172 |    40 |    bounds_protected |
+| glitchshield::secval::SecUsize::get                           |    16 |       160 |       160 |     8 |    bounds_protected |
+| glitchshield::gsbool::GsBool::either                          |     4 |       152 |       152 |    32 |       fsm_protected |
+| glitchshield::secval::SecU32::le<u32>                         |     3 |       138 |       138 |    24 |     retry_protected |
+| glitchshield::flowsig::FlowSig::unseal                        |     2 |       134 |        18 |    56 |     retry_protected |
 
 The same two rankings at opt-level `3`:
 
-| function                                  | bytes | images |
-|-------------------------------------------|------:|-------:|
-| glitchshield::ct::eq                      |   760 |      1 |
-| glitchshield::ct::select_bytes            |   712 |      1 |
-| glitchshield::ct::cond_copy               |   588 |      1 |
-| glitchshield::secval::SecU32::range_check |   200 |      1 |
-| glitchshield::secval::SecUsize::in_range  |   196 |      1 |
-| glitchshield::ct::eq_u32                  |   116 |      1 |
-| glitchshield::secval::SecU32::eq_plain    |   116 |      5 |
-| glitchshield::secval::SecU32::eq          |   112 |      1 |
-| glitchshield::secval::SecU32::le_plain    |   112 |      1 |
-| glitchshield::secval::SecU32::lt          |   108 |      1 |
+| function                                                      | bytes | images |
+|---------------------------------------------------------------|------:|-------:|
+| glitchshield::ct::eq                                          |   760 |      1 |
+| glitchshield::ct::select_bytes                                |   712 |      1 |
+| glitchshield::ct::cond_copy                                   |   588 |      1 |
+| glitchshield::secval::SecUsize::in_range<usize, usize, usize> |   200 |      1 |
+| glitchshield::secval::SecU32::eq<u32>                         |   116 |      7 |
+| glitchshield::gsbool::GsBool::either                          |    96 |      1 |
+| glitchshield::handler::glitch_trigger                         |    88 |      8 |
+| <glitchshield::gsbool::GsBool as core::ops::bit::Not>::not    |    60 |      1 |
+| glitchshield::flowsig::FlowSig::grant                         |    60 |      4 |
+| glitchshield::flowsig::FlowSig::unseal                        |    52 |      4 |
 
-| function                                   | calls | inclusive | exclusive | stack |               image |
-|--------------------------------------------|------:|----------:|----------:|------:|--------------------:|
-| glitchshield::secval::SecU32::eq_plain     |    18 |       846 |       846 |    24 |     retry_protected |
-| glitchshield::secval::SecU32Dual::eq_plain |     6 |       660 |        96 |    48 |     retry_protected |
-| glitchshield::ct::select_bytes             |     1 |       333 |       333 |    72 |    select_protected |
-| glitchshield::ct::cond_copy                |     1 |       266 |       266 |    72 |    select_protected |
-| glitchshield::ct::eq                       |     1 |       241 |       241 |    72 | pin_protected_basic |
-| glitchshield::callstack::CallStack::pop    |     2 |       236 |        80 |    64 | pin_protected_basic |
-| glitchshield::flow::StepCounter::next      |    16 |       176 |       176 |     8 |      loop_protected |
-| glitchshield::secval::SecUsize::get        |    17 |       170 |       170 |     8 |    bounds_protected |
-| glitchshield::permit::Permit::unseal       |     2 |       166 |        72 |    56 |     retry_protected |
-| glitchshield::gsbool::GsBool::or           |     4 |       152 |       152 |    32 |       fsm_protected |
+| function                                                      | calls | inclusive | exclusive | stack |               image |
+|---------------------------------------------------------------|------:|----------:|----------:|------:|--------------------:|
+| glitchshield::ct::select_bytes                                |     1 |       333 |       333 |    72 |    select_protected |
+| glitchshield::secval::SecU32::eq<u32>                         |     6 |       282 |       282 |    24 |     retry_protected |
+| glitchshield::ct::cond_copy                                   |     1 |       266 |       266 |    72 |    select_protected |
+| glitchshield::ct::eq                                          |     1 |       241 |       241 |    72 | pin_protected_basic |
+| glitchshield::flow::StepCounter::next                         |    16 |       176 |       176 |     8 |      loop_protected |
+| glitchshield::secval::SecUsize::in_range<usize, usize, usize> |     2 |       172 |       172 |    40 |    bounds_protected |
+| glitchshield::secval::SecUsize::get                           |    16 |       160 |       160 |     8 |    bounds_protected |
+| glitchshield::gsbool::GsBool::either                          |     4 |       152 |       152 |    32 |       fsm_protected |
+| glitchshield::flowsig::FlowSig::unseal                        |     2 |       128 |        34 |    48 |     retry_protected |
+| glitchshield::flow::StepCounter::verify                       |     2 |       116 |        22 |    40 |      loop_protected |
 
 #### RV32IMC
 
 Text + rodata, bytes:
 
-| image               |          0 |           1 |           2 |           3 |           s |           z |       3+lto |       s+lto |
-|---------------------|-----------:|------------:|------------:|------------:|------------:|------------:|------------:|------------:|
-| pin_unprotected     |       2672 |         192 |         190 |         190 |         174 |         192 |         190 |         172 |
-| pin_protected_basic | 4082 x1.53 | 2216 x11.54 | 2158 x11.36 | 2158 x11.36 | 2528 x14.53 | 2588 x13.48 | 2254 x11.86 | 2298 x13.36 |
-| pin_protected       | 4286 x1.60 | 2176 x11.33 | 2116 x11.14 | 2116 x11.14 | 2298 x13.21 | 2500 x13.02 | 2044 x10.76 | 2116 x12.30 |
-| gsif_only           | 1040 x0.39 |   384 x2.00 |   352 x1.85 |   352 x1.85 |   380 x2.18 |   396 x2.06 |   352 x1.85 |   356 x2.07 |
-| retry_unprotected   |        634 |         210 |         208 |         208 |         202 |         220 |         208 |         200 |
-| retry_protected     | 6044 x9.53 | 3480 x16.57 | 3380 x16.25 | 3380 x16.25 | 3502 x17.34 | 3820 x17.36 | 3990 x19.18 | 3396 x16.98 |
-| fsm_unprotected     |        775 |         292 |         294 |         278 |         286 |         290 |         278 |         260 |
-| fsm_protected       | 4008 x5.17 |  2076 x7.11 |  1976 x6.72 |  1976 x7.11 |  1906 x6.66 |  2050 x7.07 |  1974 x7.10 |  1682 x6.47 |
-| bounds_unprotected  |        474 |         188 |         188 |         188 |         180 |         188 |         188 |         180 |
-| bounds_protected    | 2020 x4.26 |  1166 x6.20 |  1116 x5.94 |  1116 x5.94 |  1156 x6.42 |  1328 x7.06 |   978 x5.20 |   954 x5.30 |
-| loop_unprotected    |        626 |         294 |         498 |         498 |         204 |         220 |         498 |         182 |
-| loop_protected      | 3788 x6.05 |  2302 x7.83 |  2196 x4.41 |  2196 x4.41 | 2466 x12.09 | 2578 x11.72 |  2298 x4.61 | 2186 x12.01 |
-| select_unprotected  |        878 |         322 |         340 |         340 |         334 |         366 |         340 |         332 |
-| select_protected    | 5264 x6.00 |  1490 x4.63 |  1390 x4.09 |  1390 x4.09 |  1250 x3.74 |  1354 x3.70 |  2074 x6.10 |  1116 x3.36 |
+| image               |          0 |           1 |           2 |           3 |           s |          z |       3+lto |      s+lto |
+|---------------------|-----------:|------------:|------------:|------------:|------------:|-----------:|------------:|-----------:|
+| pin_unprotected     |       2672 |         192 |         190 |         190 |         174 |        192 |         190 |        172 |
+| pin_protected_basic | 2796 x1.05 |  1460 x7.60 |  1514 x7.97 |  1514 x7.97 |  1410 x8.10 | 1430 x7.45 |  1560 x8.21 | 1184 x6.88 |
+| pin_protected       | 3082 x1.15 |  1430 x7.45 |  1508 x7.94 |  1508 x7.94 |  1258 x7.23 | 1382 x7.20 |  1366 x7.19 | 1094 x6.36 |
+| gsif_only           | 1040 x0.39 |   384 x2.00 |   352 x1.85 |   352 x1.85 |   380 x2.18 |  396 x2.06 |   352 x1.85 |  356 x2.07 |
+| retry_unprotected   |        634 |         210 |         208 |         208 |         202 |        220 |         208 |        200 |
+| retry_protected     | 4190 x6.61 | 2332 x11.10 | 2408 x11.58 | 2518 x12.11 | 2048 x10.14 | 2154 x9.79 | 2448 x11.77 | 1922 x9.61 |
+| fsm_unprotected     |        775 |         292 |         294 |         278 |         286 |        290 |         278 |        260 |
+| fsm_protected       | 4124 x5.32 |  1926 x6.60 |  1988 x6.76 |  1988 x7.15 |  1736 x6.07 | 1834 x6.32 |  1924 x6.92 | 1580 x6.08 |
+| bounds_unprotected  |        474 |         188 |         188 |         188 |         180 |        188 |         188 |        180 |
+| bounds_protected    | 1740 x3.67 |   908 x4.83 |   862 x4.59 |   862 x4.59 |   898 x4.99 |  958 x5.10 |   802 x4.27 |  798 x4.43 |
+| loop_unprotected    |        626 |         294 |         498 |         498 |         204 |        220 |         498 |        182 |
+| loop_protected      | 2140 x3.42 |  1446 x4.92 |  1518 x3.05 |  1518 x3.05 |  1186 x5.81 | 1272 x5.78 |  1608 x3.23 | 1042 x5.73 |
+| select_unprotected  |        878 |         322 |         340 |         340 |         334 |        366 |         340 |        332 |
+| select_protected    | 5264 x6.00 |  1490 x4.63 |  1390 x4.09 |  1390 x4.09 |  1250 x3.74 | 1354 x3.70 |  2074 x6.10 | 1116 x3.36 |
 
 Stack high-water mark, bytes:
 
-| image               |         0 |          1 |          2 |          3 |          s |          z |      3+lto |      s+lto |
-|---------------------|----------:|-----------:|-----------:|-----------:|-----------:|-----------:|-----------:|-----------:|
-| pin_unprotected     |       176 |         16 |         16 |         16 |         16 |         16 |         16 |         16 |
-| pin_protected_basic | 640 x3.64 | 304 x19.00 | 304 x19.00 | 304 x19.00 | 416 x26.00 | 432 x27.00 | 304 x19.00 | 432 x27.00 |
-| pin_protected       | 608 x3.45 | 320 x20.00 | 320 x20.00 | 320 x20.00 | 416 x26.00 | 352 x22.00 | 272 x17.00 | 416 x26.00 |
-| gsif_only           | 160 x0.91 |   32 x2.00 |   32 x2.00 |   32 x2.00 |   32 x2.00 |   32 x2.00 |   32 x2.00 |   32 x2.00 |
-| retry_unprotected   |       128 |         16 |         16 |         16 |         16 |         16 |         16 |         16 |
-| retry_protected     | 640 x5.00 | 368 x23.00 | 368 x23.00 | 368 x23.00 | 496 x31.00 | 368 x23.00 | 368 x23.00 | 496 x31.00 |
-| fsm_unprotected     |       128 |         16 |         16 |         16 |         16 |         16 |         16 |         32 |
-| fsm_protected       | 288 x2.25 |  128 x8.00 |  128 x8.00 |  128 x8.00 |  144 x9.00 |  128 x8.00 |  112 x7.00 |  144 x4.50 |
-| bounds_unprotected  |       128 |         16 |         16 |         16 |         16 |         16 |         16 |         16 |
-| bounds_protected    | 304 x2.38 |   96 x6.00 |   96 x6.00 |   96 x6.00 |   96 x6.00 | 160 x10.00 |   48 x3.00 |   48 x3.00 |
-| loop_unprotected    |       112 |         32 |         16 |         16 |         32 |         32 |         16 |         16 |
-| loop_protected      | 416 x3.71 |  288 x9.00 | 288 x18.00 | 288 x18.00 | 384 x12.00 | 336 x10.50 | 288 x18.00 | 400 x25.00 |
-| select_unprotected  |       160 |         32 |         32 |         32 |         32 |         32 |         32 |         32 |
-| select_protected    | 704 x4.40 |   80 x2.50 |   80 x2.50 |   80 x2.50 |   80 x2.50 |   64 x2.00 |   80 x2.50 |   80 x2.50 |
+| image               |         0 |          1 |          2 |          3 |         s |         z |      3+lto |      s+lto |
+|---------------------|----------:|-----------:|-----------:|-----------:|----------:|----------:|-----------:|-----------:|
+| pin_unprotected     |       176 |         16 |         16 |         16 |        16 |        16 |         16 |         16 |
+| pin_protected_basic | 304 x1.73 |  112 x7.00 |  112 x7.00 |  112 x7.00 | 112 x7.00 | 112 x7.00 |   96 x6.00 |  112 x7.00 |
+| pin_protected       | 272 x1.55 |  128 x8.00 |  128 x8.00 |  128 x8.00 | 144 x9.00 | 144 x9.00 |   80 x5.00 |  112 x7.00 |
+| gsif_only           | 160 x0.91 |   32 x2.00 |   32 x2.00 |   32 x2.00 |  32 x2.00 |  32 x2.00 |   32 x2.00 |   32 x2.00 |
+| retry_unprotected   |       128 |         16 |         16 |         16 |        16 |        16 |         16 |         16 |
+| retry_protected     | 272 x2.12 | 160 x10.00 | 160 x10.00 | 160 x10.00 | 128 x8.00 | 128 x8.00 | 176 x11.00 | 176 x11.00 |
+| fsm_unprotected     |       128 |         16 |         16 |         16 |        16 |        16 |         16 |         32 |
+| fsm_protected       | 288 x2.25 |  112 x7.00 |  112 x7.00 |  112 x7.00 | 128 x8.00 | 128 x8.00 |  112 x7.00 |  128 x4.00 |
+| bounds_unprotected  |       128 |         16 |         16 |         16 |        16 |        16 |         16 |         16 |
+| bounds_protected    | 272 x2.12 |   96 x6.00 |   96 x6.00 |   96 x6.00 |  96 x6.00 |  80 x5.00 |   96 x6.00 |   96 x6.00 |
+| loop_unprotected    |       112 |         32 |         16 |         16 |        32 |        32 |         16 |         16 |
+| loop_protected      | 192 x1.71 |   96 x3.00 |  112 x7.00 |  112 x7.00 |  96 x3.00 | 112 x3.50 |  144 x9.00 |   96 x6.00 |
+| select_unprotected  |       160 |         32 |         32 |         32 |        32 |        32 |         32 |         32 |
+| select_protected    | 704 x4.40 |   80 x2.50 |   80 x2.50 |   80 x2.50 |  80 x2.50 |  64 x2.00 |   80 x2.50 |   80 x2.50 |
 
 Executed instructions:
 
-| image               |           0 |           1 |           2 |           3 |           s |           z |       3+lto |       s+lto |
-|---------------------|------------:|------------:|------------:|------------:|------------:|------------:|------------:|------------:|
-| pin_unprotected     |         748 |          52 |          51 |          51 |          84 |          97 |          51 |          85 |
-| pin_protected_basic |  4281 x5.72 | 1348 x25.92 | 1257 x24.65 | 1257 x24.65 | 1647 x19.61 | 2055 x21.19 | 1045 x20.49 | 1390 x16.35 |
-| pin_protected       |  4456 x5.96 | 1083 x20.83 | 1009 x19.78 | 1009 x19.78 | 1424 x16.95 | 1790 x18.45 |  893 x17.51 | 1237 x14.55 |
-| gsif_only           |   501 x0.67 |    76 x1.46 |    68 x1.33 |    68 x1.33 |    87 x1.04 |   100 x1.03 |    68 x1.33 |    83 x0.98 |
-| retry_unprotected   |         452 |          60 |          59 |          59 |          75 |          87 |          59 |          75 |
-| retry_protected     | 7439 x16.46 | 2595 x43.25 | 2506 x42.47 | 2506 x42.47 | 3036 x40.48 | 4106 x47.20 | 2177 x36.90 | 2718 x36.24 |
-| fsm_unprotected     |         497 |          67 |          66 |          59 |          82 |          94 |          59 |          74 |
-| fsm_protected       |  4328 x8.71 | 1299 x19.39 | 1256 x19.03 | 1256 x21.29 | 1363 x16.62 | 1939 x20.63 | 1125 x19.07 | 1241 x16.77 |
-| bounds_unprotected  |        1059 |          97 |          97 |          97 |          96 |         129 |          97 |          96 |
-| bounds_protected    |  1978 x1.87 |   563 x5.80 |   548 x5.65 |   548 x5.65 |   557 x5.80 |   875 x6.78 |   416 x4.29 |   415 x4.32 |
-| loop_unprotected    |        1611 |         258 |         153 |         153 |         304 |         325 |         153 |         196 |
-| loop_protected      |  5420 x3.36 |  2018 x7.82 | 1689 x11.04 | 1689 x11.04 |  2292 x7.54 |  2773 x8.53 |  1390 x9.08 |  1721 x8.78 |
-| select_unprotected  |         654 |          77 |          96 |          96 |         111 |         149 |          96 |         111 |
-| select_protected    |  6068 x9.28 |  784 x10.18 |   709 x7.39 |   709 x7.39 |   759 x6.84 |   865 x5.81 |   546 x5.69 |   720 x6.49 |
+| image               |          0 |           1 |           2 |           3 |           s |           z |       3+lto |       s+lto |
+|---------------------|-----------:|------------:|------------:|------------:|------------:|------------:|------------:|------------:|
+| pin_unprotected     |        748 |          52 |          51 |          51 |          84 |          97 |          51 |          85 |
+| pin_protected_basic | 2325 x3.11 |  653 x12.56 |  624 x12.24 |  624 x12.24 |   676 x8.05 |   727 x7.49 |   485 x9.51 |   577 x6.79 |
+| pin_protected       | 2601 x3.48 |   462 x8.88 |   440 x8.63 |   440 x8.63 |   528 x6.29 |   588 x6.06 |   382 x7.49 |   474 x5.58 |
+| gsif_only           |  501 x0.67 |    76 x1.46 |    68 x1.33 |    68 x1.33 |    87 x1.04 |   100 x1.03 |    68 x1.33 |    83 x0.98 |
+| retry_unprotected   |        452 |          60 |          59 |          59 |          75 |          87 |          59 |          75 |
+| retry_protected     | 4060 x8.98 | 1192 x19.87 | 1165 x19.75 | 1149 x19.47 | 1274 x16.99 | 1424 x16.37 | 1033 x17.51 | 1149 x15.32 |
+| fsm_unprotected     |        497 |          67 |          66 |          59 |          82 |          94 |          59 |          74 |
+| fsm_protected       | 4062 x8.17 | 1114 x16.63 | 1085 x16.44 | 1085 x18.39 | 1202 x14.66 | 1289 x13.71 |  975 x16.53 | 1104 x14.92 |
+| bounds_unprotected  |       1059 |          97 |          97 |          97 |          96 |         129 |          97 |          96 |
+| bounds_protected    | 1948 x1.84 |   548 x5.65 |   535 x5.52 |   535 x5.52 |   542 x5.65 |   758 x5.88 |   438 x4.52 |   437 x4.55 |
+| loop_unprotected    |       1611 |         258 |         153 |         153 |         304 |         325 |         153 |         196 |
+| loop_protected      | 3619 x2.25 |  1353 x5.24 |  1106 x7.23 |  1106 x7.23 |  1404 x4.62 |  1557 x4.79 |   990 x6.47 |  1070 x5.46 |
+| select_unprotected  |        654 |          77 |          96 |          96 |         111 |         149 |          96 |         111 |
+| select_protected    | 6068 x9.28 |  784 x10.18 |   709 x7.39 |   709 x7.39 |   759 x6.84 |   865 x5.81 |   546 x5.69 |   720 x6.49 |
 
 #### Reading them
 
 * The unprotected images are a few dozen instructions: the factors are
   large because the denominator is tiny. The absolute figures are the
-  ones to budget with: a protected operation is 0.9 to 3.0 kB of code,
-  100 to 520 bytes of stack and 1 100 to 5 300 cycles on Thumb at
+  ones to budget with: a protected operation is 0.7 to 2.0 kB of code,
+  96 to 160 bytes of stack and 700 to 2 600 cycles on Thumb at
   opt-levels `3` and `s`.
-* Against the previous measurement (every operation verifying its
-  operands, every check in two forms), the seven protected images
-  together: text 18 468 -> 12 632 bytes at `3` and 17 636 -> 13 400 at
-  `s`; cycles 35 870 -> 15 504 and 48 555 -> 19 692; stack about the
-  same at `3`, 13 % less at `s`. What that removal cost in faults is in
-  "How the library got here".
-* `retry_protected` is the dearest image on every axis: on top of a PIN
-  comparison it loads the persistent try counter into a `SecU32Dual`,
-  pays for the attempt, writes the counter back and reads it again
-  before the verdict.
-* On Thumb, opt-level `s` is not reliably smaller than `3` on these
-  images, and it costs more cycles and stack.
+* Against the previous measurement (shadow call stack, two flow
+  mechanisms, two-copy counters; see "The simplification pass"), the
+  seven protected images together: text 12 632 -> 10 284 bytes at `3`
+  and 13 400 -> 8 032 at `s`; cycles 15 504 -> 9 614 and 19 692 ->
+  11 365; stack 1 792 -> 968 and 2 176 -> 880 bytes.
+* `retry_protected` and `fsm_protected` are the dearest images: on top
+  of a PIN comparison the first loads the persistent try counter, pays
+  for the attempt, writes the counter back and reads it again before
+  the verdict; the second runs two commands.
+* On Thumb, opt-level `s` is smaller than `3` on these images (but
+  `bounds_protected`, 744 against 716 bytes) and costs 3 % to 36 % more
+  cycles.
 * opt-level `0` is not a configuration to ship, for cost as for faults.
-* In the rankings the time is in the comparisons (`SecU32::eq_plain`,
-  the two-copy `SecU32Dual`), the byte functions of `ct` and the
-  bookkeeping of the call stack; the largest functions are the byte
-  functions and the range checks.
+* In the rankings the time is in the comparisons (`SecU32::eq`,
+  `SecBytes::eq`), the byte functions of `ct` and the signature steps;
+  the largest functions are the byte functions and the range check.
 
 ### Budget view: a protected operation on a small ARMv6-M device
 
@@ -1159,18 +1168,18 @@ states.
 
 | image               | opt | flash bytes | over unprot. | % of flash | RAM bytes (stack + static) | over unprot. | % of RAM | cycles | over unprot. | at 28 MHz | at 48 MHz | cycles, 32-cycle muls |
 |---------------------|----:|------------:|-------------:|-----------:|---------------------------:|-------------:|---------:|-------:|-------------:|----------:|----------:|----------------------:|
-| pin_protected_basic |   s |        2360 |        +2212 |      0.72% |              456 (448 + 8) |         +416 |    4.45% |   2994 |        +2846 |  106.9 us |   62.4 us |                  2994 |
-| pin_protected_basic |   3 |        2256 |        +2120 |      0.69% |              360 (352 + 8) |         +332 |    3.52% |   2286 |        +2200 |   81.6 us |   47.6 us |                  2286 |
-| pin_protected       |   s |        2152 |        +2004 |      0.66% |              456 (448 + 8) |         +416 |    4.45% |   2514 |        +2366 |   89.8 us |   52.4 us |                  2514 |
-| pin_protected       |   3 |        1664 |        +1528 |      0.51% |              352 (344 + 8) |         +324 |    3.44% |   1715 |        +1629 |   61.2 us |   35.7 us |                  1715 |
-| retry_protected     |   s |        3028 |        +2864 |      0.92% |              520 (512 + 8) |         +488 |    5.08% |   5285 |        +5157 |  188.8 us |  110.1 us |                  5285 |
-| retry_protected     |   3 |        2584 |        +2428 |      0.79% |              392 (384 + 8) |         +360 |    3.83% |   4238 |        +4137 |  151.4 us |   88.3 us |                  4238 |
-| fsm_protected       |   s |        1512 |        +1314 |      0.46% |              152 (144 + 8) |         +128 |    1.48% |   2257 |        +2103 |   80.6 us |   47.0 us |                  2257 |
-| fsm_protected       |   3 |        1544 |        +1360 |      0.47% |              168 (160 + 8) |         +144 |    1.64% |   2011 |        +1906 |   71.8 us |   41.9 us |                  2011 |
-| bounds_protected    |   s |         968 |         +824 |      0.30% |              112 (104 + 8) |          +88 |    1.09% |   1106 |         +918 |   39.5 us |   23.0 us |                  1106 |
-| bounds_protected    |   3 |         936 |         +748 |      0.29% |              120 (112 + 8) |          +92 |    1.17% |   1077 |         +930 |   38.5 us |   22.4 us |                  1077 |
-| loop_protected      |   s |        2264 |        +2116 |      0.69% |              400 (392 + 8) |         +368 |    3.91% |   4173 |        +3663 |  149.0 us |   86.9 us |                  5661 |
-| loop_protected      |   3 |        1696 |        +1360 |      0.52% |              296 (288 + 8) |         +272 |    2.89% |   2916 |        +2719 |  104.1 us |   60.8 us |                  4404 |
+| pin_protected_basic |   s |        1192 |        +1044 |      0.36% |              136 (128 + 8) |          +96 |    1.33% |   1262 |        +1114 |   45.1 us |   26.3 us |                  1262 |
+| pin_protected_basic |   3 |        1768 |        +1632 |      0.54% |              160 (152 + 8) |         +132 |    1.56% |   1154 |        +1068 |   41.2 us |   24.0 us |                  1154 |
+| pin_protected       |   s |        1028 |         +880 |      0.31% |              152 (144 + 8) |         +112 |    1.48% |    905 |         +757 |   32.3 us |   18.9 us |                   905 |
+| pin_protected       |   3 |        1188 |        +1052 |      0.36% |              136 (128 + 8) |         +108 |    1.33% |    689 |         +603 |   24.6 us |   14.4 us |                   689 |
+| retry_protected     |   s |        1624 |        +1460 |      0.50% |              160 (152 + 8) |         +128 |    1.56% |   2202 |        +2074 |   78.6 us |   45.9 us |                  2202 |
+| retry_protected     |   3 |        1940 |        +1784 |      0.59% |              168 (160 + 8) |         +136 |    1.64% |   1887 |        +1786 |   67.4 us |   39.3 us |                  1887 |
+| fsm_protected       |   s |        1380 |        +1182 |      0.42% |              144 (136 + 8) |         +120 |    1.41% |   2029 |        +1875 |   72.5 us |   42.3 us |                  2029 |
+| fsm_protected       |   3 |        1544 |        +1360 |      0.47% |              144 (136 + 8) |         +120 |    1.41% |   1716 |        +1611 |   61.3 us |   35.8 us |                  1716 |
+| bounds_protected    |   s |         744 |         +600 |      0.23% |               104 (96 + 8) |          +80 |    1.02% |   1056 |         +868 |   37.7 us |   22.0 us |                  1056 |
+| bounds_protected    |   3 |         716 |         +528 |      0.22% |              112 (104 + 8) |          +84 |    1.09% |   1028 |         +881 |   36.7 us |   21.4 us |                  1028 |
+| loop_protected      |   s |         948 |         +800 |      0.29% |               104 (96 + 8) |          +72 |    1.02% |   2548 |        +2038 |   91.0 us |   53.1 us |                  4036 |
+| loop_protected      |   3 |        1176 |         +840 |      0.36% |              144 (136 + 8) |         +120 |    1.41% |   1879 |        +1682 |   67.1 us |   39.1 us |                  3367 |
 | select_protected    |   s |        1116 |         +876 |      0.34% |              136 (128 + 8) |          +96 |    1.33% |   1363 |        +1180 |   48.7 us |   28.4 us |                  1363 |
 | select_protected    |   3 |        1952 |        +1716 |      0.60% |              160 (152 + 8) |         +128 |    1.56% |   1261 |        +1109 |   45.0 us |   26.3 us |                  1261 |
 
@@ -1207,8 +1216,7 @@ other reuse the same stack), and the time column is.
   ELF symbol table: inlined library code is charged to the function it
   was inlined into, and a function that jumps into the middle of another
   one (outlined code) is not followed as a call.
-* Not measured: energy, the cost of `Jitter` delays (not exercised by
-  the scenarios), anything with the `link-handler` feature.
+* Not measured: energy, anything with the `link-handler` feature.
 
 ## Limits
 
@@ -1246,8 +1254,6 @@ other reuse the same stack), and the time column is.
 * On RV32, loads and stores at unaligned addresses are allowed; a core
   that traps on them would turn a few outcomes into crashes. On Thumb
   they fault, as on a Cortex-M0.
-* **Not exercised:** `Jitter`, `SecU8`/`SecU16`/`SecU64` and the 64-bit
-  `ct` functions, the secure arithmetic beyond `dec` and the comparisons,
-  `SecState::try_transition` / `get`, `SecSwitch::end_any`,
-  `StepCounter::track`, `CallStack::enter` guards, `FlowSig::unseal`, the
+* **Not exercised:** `SecU64`, the secure arithmetic beyond `dec` and
+  the comparisons, `SecState::get` / `set` / `expect`, the
   `link-handler` feature. The glitch handler only reports.
