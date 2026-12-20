@@ -12,6 +12,12 @@ categories = ["no-std", "no-std::no-alloc", "embedded", "cryptography"]
 # Anchored: an unanchored "README.md" would also match campaign/README.md.
 include = ["/src/**", "/README.md", "/LICENSE", "/NOTICE", "/Cargo.toml"]
 
+[features]
+# Call a link-time handler (`glitchshield_glitch_handler`, defined by the
+# application) instead of one registered at run time: no function pointer
+# in RAM. Removes `set_glitch_handler`. See `glitch_trigger`.
+link-handler = []
+
 [dependencies]
 
 [lints.rust]

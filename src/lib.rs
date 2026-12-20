@@ -26,9 +26,11 @@ pub use flow::__private;
 pub use flow::{Counted, SecSwitch, StepCounter, Tracked, counted, switch_default_attack};
 pub use flowsig::{FlowSig, flowsig_expect, flowsig_step};
 pub use gsbool::GsBool;
-pub use handler::{
-    GlitchHandler, Reason, clear_glitch_handler, glitch_trigger, set_glitch_handler,
-};
+#[cfg(all(test, feature = "link-handler"))]
+pub(crate) use handler::set_glitch_handler;
+#[cfg(not(feature = "link-handler"))]
+pub use handler::{GlitchHandler, clear_glitch_handler, set_glitch_handler};
+pub use handler::{Reason, glitch_trigger};
 pub use jitter::Jitter;
 pub use secenum::{SecEnum, SecState};
 pub use secval::{

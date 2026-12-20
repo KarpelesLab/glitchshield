@@ -45,11 +45,14 @@ pub fn read_u8(byte: &u8) -> u8 {
 /// Compiler barrier: forces the compiler to rematerialize memory state, so
 /// the two halves of a redundant check cannot be merged.
 ///
-/// On architectures with stable inline assembly this is an empty `asm!`
-/// block, which the compiler must assume reads and writes arbitrary memory
-/// (the equivalent of upstream's `__asm__ volatile("" ::: "memory")`).
-/// Elsewhere it falls back to `compiler_fence` + `black_box`, which is a
-/// weaker, best-effort barrier.
+/// On every architecture where inline assembly is stable at this crate's
+/// MSRV (x86, x86_64, arm, aarch64, arm64ec, riscv32, riscv64,
+/// loongarch32, loongarch64, s390x, powerpc, powerpc64) this is an empty
+/// `asm!` block, which the compiler must assume reads and writes arbitrary
+/// memory (the equivalent of upstream's
+/// `__asm__ volatile("" ::: "memory")`). Elsewhere (wasm, MIPS, AVR,
+/// MSP430, SPARC, Xtensa..., and under Miri) it falls back to
+/// `compiler_fence` + `black_box`, which is a weaker, best-effort barrier.
 #[inline(always)]
 pub fn barrier() {
     #[cfg(all(
@@ -59,29 +62,28 @@ pub fn barrier() {
             target_arch = "x86_64",
             target_arch = "arm",
             target_arch = "aarch64",
+            target_arch = "arm64ec",
             target_arch = "riscv32",
             target_arch = "riscv64",
+            target_arch = "loongarch32",
             target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
         )
     ))]
-    // SAFETY: the block contains no instruction; it only tells the
-    // compiler that memory may have been read and written.
-    unsafe {
-        core::arch::asm!("", options(nostack, preserves_flags));
+    {
+        // SAFETY: the block contains no instruction; it only tells the
+        // compiler that memory may have been read and written.
+        unsafe {
+            core::arch::asm!("", options(nostack, preserves_flags));
+        }
+        // Skips the fallback below, which exists only for the other
+        // architectures (written this way so the list appears once).
+        return;
     }
 
-    #[cfg(not(all(
-        not(miri),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64",
-        )
-    )))]
+    #[allow(unreachable_code)]
     {
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         core::hint::black_box(());
