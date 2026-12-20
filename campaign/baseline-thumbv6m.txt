@@ -7,41 +7,41 @@
 # The goal is to bring every line to 0.
 # Measured with rustc 1.100.0 (0ef1bc386 2026-11-09) for thumbv6m-none-eabi.
 
-pin_protected_basic 0 = 52
-pin_protected_basic 1 = 18
+pin_protected_basic 0 = 49
+pin_protected_basic 1 = 15
 pin_protected_basic 2 = 18
 pin_protected_basic 3 = 18
-pin_protected_basic s = 12
+pin_protected_basic s = 13
 pin_protected_basic z = 14
-pin_protected_basic 3+lto = 5
+pin_protected_basic 3+lto = 4
 pin_protected_basic s+lto = 8
 
-pin_protected 0 = 1
-pin_protected 1 = 7
-pin_protected 2 = 6
-pin_protected 3 = 6
-pin_protected s = 3
-pin_protected z = 4
-pin_protected 3+lto = 4
-pin_protected s+lto = 1
+pin_protected 0 = 3
+pin_protected 1 = 0
+pin_protected 2 = 0
+pin_protected 3 = 0
+pin_protected s = 0
+pin_protected z = 0
+pin_protected 3+lto = 0
+pin_protected s+lto = 0
 
-retry_protected 0 = 2
-retry_protected 1 = 2
-retry_protected 2 = 2
-retry_protected 3 = 2
-retry_protected s = 2
-retry_protected z = 6
-retry_protected 3+lto = 1
+retry_protected 0 = 3
+retry_protected 1 = 0
+retry_protected 2 = 0
+retry_protected 3 = 0
+retry_protected s = 0
+retry_protected z = 0
+retry_protected 3+lto = 0
 retry_protected s+lto = 0
 
-fsm_protected 0 = 13
-fsm_protected 1 = 5
-fsm_protected 2 = 5
-fsm_protected 3 = 5
-fsm_protected s = 10
-fsm_protected z = 8
-fsm_protected 3+lto = 3
-fsm_protected s+lto = 2
+fsm_protected 0 = 3
+fsm_protected 1 = 0
+fsm_protected 2 = 0
+fsm_protected 3 = 0
+fsm_protected s = 0
+fsm_protected z = 0
+fsm_protected 3+lto = 0
+fsm_protected s+lto = 0
 
 bounds_protected 0 = 0
 bounds_protected 1 = 0
@@ -52,20 +52,20 @@ bounds_protected z = 0
 bounds_protected 3+lto = 0
 bounds_protected s+lto = 0
 
-loop_protected 0 = 168
-loop_protected 1 = 122
-loop_protected 2 = 6
-loop_protected 3 = 6
-loop_protected s = 98
-loop_protected z = 121
-loop_protected 3+lto = 6
-loop_protected s+lto = 6
+loop_protected 0 = 40
+loop_protected 1 = 18
+loop_protected 2 = 13
+loop_protected 3 = 13
+loop_protected s = 2
+loop_protected z = 6
+loop_protected 3+lto = 14
+loop_protected s+lto = 14
 
-select_protected 0 = 65
-select_protected 1 = 20
-select_protected 2 = 19
-select_protected 3 = 19
-select_protected s = 17
-select_protected z = 24
-select_protected 3+lto = 23
-select_protected s+lto = 18
+select_protected 0 = 5
+select_protected 1 = 1
+select_protected 2 = 1
+select_protected 3 = 1
+select_protected s = 2
+select_protected z = 0
+select_protected 3+lto = 0
+select_protected s+lto = 0

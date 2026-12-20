@@ -179,9 +179,9 @@ jobs:
       # ---------------------------------------------------------------
       # Quick regression gate: fails if the protected firmware loses to
       # more single faults than campaign/baseline.txt records.
-      CAMPAIGN_CMD: cargo run --release --manifest-path campaign/runner/Cargo.toml -- --quick --baseline campaign/baseline.txt
+      CAMPAIGN_CMD: cargo run --release --manifest-path campaign/runner/Cargo.toml -- --arch all --quick --baseline campaign/baseline.txt
       # Extra rustup targets the campaign needs (comma separated).
-      CAMPAIGN_TARGETS: riscv32imc-unknown-none-elf
+      CAMPAIGN_TARGETS: riscv32imc-unknown-none-elf,thumbv6m-none-eabi
       # The baseline counts depend on code generation: keep this in step
       # with the rustc version recorded in campaign/baseline.txt.
       CAMPAIGN_TOOLCHAIN: "1.100.0"
