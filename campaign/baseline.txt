@@ -1,0 +1,14 @@
+# glitchshield campaign baseline.
+# Successful SINGLE faults (model a, one skipped instruction, plus model c,
+# one flipped instruction bit) on the pin_protected firmware, per build
+# configuration. The gate fails when a configuration exceeds its line.
+# A missing line means 0. The goal is to bring every line to 0.
+# Measured with rustc 1.100.0 (0ef1bc386 2026-11-09) for riscv32imc-unknown-none-elf.
+0 = 716
+1 = 23
+2 = 27
+3 = 25
+s = 29
+z = 40
+3+lto = 7
+s+lto = 37

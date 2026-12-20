@@ -1,0 +1,53 @@
+[package]
+name = "glitchshield-campaign-firmware"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Bare-metal RV32 victim firmware for the glitchshield fault-injection campaign"
+
+# Standalone on purpose: not a member of any workspace, so the published
+# root crate stays dependency-free and its `cargo test` never builds this.
+[workspace]
+
+[dependencies]
+glitchshield = { path = "../.." }
+
+[lib]
+test = false
+bench = false
+doctest = false
+
+[[bin]]
+name = "pin_unprotected"
+test = false
+bench = false
+
+[[bin]]
+name = "pin_protected"
+test = false
+bench = false
+
+[[bin]]
+name = "gsif_only"
+test = false
+bench = false
+
+[[bin]]
+name = "selftest"
+test = false
+bench = false
+
+# The runner overrides opt-level and lto through CARGO_PROFILE_RELEASE_*
+# to sweep several configurations. `lto = false` is cargo's default and
+# keeps the library functions as separate symbols, which lets the runner
+# attribute a successful fault to a library function.
+[profile.release]
+opt-level = 3
+lto = false
+panic = "abort"
+debug = "line-tables-only"
+overflow-checks = false
+
+[profile.dev]
+panic = "abort"

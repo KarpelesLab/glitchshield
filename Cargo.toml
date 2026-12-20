@@ -9,7 +9,8 @@ repository = "https://github.com/KarpelesLab/glitchshield"
 readme = "README.md"
 keywords = ["fault-injection", "glitch", "hardening", "embedded", "constant-time"]
 categories = ["no-std", "no-std::no-alloc", "embedded", "cryptography"]
-include = ["src/**", "README.md", "LICENSE", "NOTICE", "Cargo.toml"]
+# Anchored: an unanchored "README.md" would also match campaign/README.md.
+include = ["/src/**", "/README.md", "/LICENSE", "/NOTICE", "/Cargo.toml"]
 
 [dependencies]
 
