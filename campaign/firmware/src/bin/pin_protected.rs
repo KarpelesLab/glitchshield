@@ -9,21 +9,28 @@
 //!
 //! * `StepCounter` over the PIN input loop,
 //! * `SecU32` try counter, decremented before the compare,
-//! * `ct::eq` for the compare, giving a `GsBool`,
-//! * `gs_if!` + `assert_true` / `verify` on the decision,
+//! * `ct::eq_distinct` for the compare (candidate against reference),
+//!   giving a `GsBool`,
+//! * `gs_if!` on that `GsBool` + `assert_true` / `assert_false`,
 //! * `FlowSig` over the whole path,
 //! * `CallStack` push/pop, `assert_ran`, and an armed token on the
-//!   unlock routine.
+//!   unlock routine,
+//! * the unlock command sealed under the decision and unsealed
+//!   (`GsBool::unseal`) inside the unlock routine.
 #![no_std]
 #![no_main]
+
+use core::ptr;
 
 use glitchshield::consts::*;
 use glitchshield::{
     CallStack, FlowSig, GsBool, Reason, SecU32, StepCounter, ct, flowsig_expect, gs_if,
     set_glitch_handler,
 };
-use glitchshield_campaign_firmware::abi::{MAX_TRIES, PIN_LEN, STORED_PIN};
-use glitchshield_campaign_firmware::{exit, pin_byte, report_detected, report_locked, unlock};
+use glitchshield_campaign_firmware::abi::{
+    MAX_TRIES, MMIO_UNLOCK, PIN_LEN, STORED_PIN, UNLOCK_MAGIC,
+};
+use glitchshield_campaign_firmware::{exit, pin_byte, report_detected, report_locked};
 
 const ID_VERIFY: u32 = ENUM_3; // function IDs
 const ID_UNLOCK: u32 = ENUM_4;
@@ -47,13 +54,28 @@ fn on_glitch(reason: Reason) {
     report_detected(reason.code())
 }
 
+/// The unlock command, sealed under the decision: the command word
+/// itself is nowhere in this image.
+const SEALED_UNLOCK: u32 = GsBool::seal(UNLOCK_MAGIC);
+
+/// The protected action, with the command word supplied by the caller
+/// (the shared `unlock()` helper hard-codes it).
+#[inline(always)]
+fn unlock_with(word: u32) {
+    // SAFETY: device register.
+    unsafe { ptr::write_volatile(MMIO_UNLOCK as usize as *mut u32, word) }
+}
+
 /// The sensitive action. It refuses to run unless its one legitimate
-/// call site armed it just before.
+/// call site armed it just before, and it cannot work without the
+/// decision: the command it writes is unsealed from `ok` here, at the
+/// point of use, so a corrupted jump that lands behind the checks writes
+/// a wrong word (see `GsBool::unseal`).
 #[inline(never)]
-fn do_unlock(dev: &mut Device) {
+fn do_unlock(dev: &mut Device, ok: GsBool) {
     dev.calls.push(ID_UNLOCK);
     dev.calls.disarm_verify(TOK_UNLOCK);
-    unlock();
+    unlock_with(ok.unseal(SEALED_UNLOCK));
     dev.calls.pop(ID_UNLOCK);
 }
 
@@ -70,15 +92,15 @@ fn verify(dev: &mut Device, pin: &[u8; PIN_LEN]) {
     dev.tries.dec();
     dev.sig.update(STEP_DEC);
 
-    let ok = ct::eq(pin, &REFERENCE_PIN);
+    let ok = ct::eq_distinct(pin, &REFERENCE_PIN);
     dev.sig.update(STEP_CMP);
 
-    gs_if!((ok == GsBool::TRUE) {
+    gs_if!((ok) {
         ok.assert_true();
         dev.sig.update(STEP_OK);
         dev.sig.verify(SIG_ACCEPTED);
         dev.calls.arm(TOK_UNLOCK);
-        do_unlock(dev);
+        do_unlock(dev, ok);
         dev.calls.assert_ran(ID_UNLOCK);
         dev.tries.set(MAX_TRIES);
     } else {
