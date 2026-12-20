@@ -1,6 +1,8 @@
 //! Function-call protection: a protected stack of function IDs, a "last
 //! completed call" latch and armed tokens.
 
+use core::ops::{Deref, DerefMut};
+
 use crate::consts::{INCOH_ARM, INCOH_CALL};
 use crate::gsbool::assert_bool;
 use crate::handler::{Reason, glitch_trigger};
@@ -17,6 +19,7 @@ use crate::volatile::{Volatile, barrier};
 /// * [`push`](Self::push) / [`pop`](Self::pop) bracket a protected
 ///   function; a skipped call, a skipped return or a rerouted call breaks
 ///   the pairing and triggers ([`Reason::CallStack`]).
+///   [`enter`](Self::enter) does both with a scope guard.
 /// * [`assert_ran`](Self::assert_ran) lets a caller prove that a callee
 ///   really completed.
 /// * [`arm`](Self::arm) / [`disarm_verify`](Self::disarm_verify) protect a
@@ -90,6 +93,49 @@ impl<const N: usize> CallStack<N> {
         self.top.inc();
     }
 
+    /// Enter a protected function for the duration of a scope: pushes
+    /// `func_id` now, and the returned [`CallGuard`] pops and checks it
+    /// when dropped, on every exit path of the function.
+    ///
+    /// The guard dereferences to the stack, so it replaces the
+    /// `&mut CallStack` it borrowed: pass `&mut guard` to callees and
+    /// call the other methods on it.
+    ///
+    /// ```
+    /// use glitchshield::{CallStack, consts::*};
+    ///
+    /// const ID_UNLOCK: u32 = ENUM_3;
+    /// const ID_CHECK_PIN: u32 = ENUM_4;
+    ///
+    /// fn check_pin(cs: &mut CallStack, pin: &[u8]) -> bool {
+    ///     let _guard = cs.enter(ID_CHECK_PIN);
+    ///     if pin.is_empty() {
+    ///         return false; // popped here...
+    ///     }
+    ///     pin == b"1234" // ...or here
+    /// }
+    ///
+    /// fn unlock(cs: &mut CallStack, pin: &[u8]) -> bool {
+    ///     let mut guard = cs.enter(ID_UNLOCK);
+    ///     let ok = check_pin(&mut guard, pin); // nested protected call
+    ///     guard.assert_ran(ID_CHECK_PIN); // it was not skipped
+    ///     guard.check(); // and we are back in `unlock`
+    ///     ok
+    /// }
+    ///
+    /// let mut cs: CallStack = CallStack::new();
+    /// assert!(unlock(&mut cs, b"1234"));
+    /// cs.assert_ran(ID_UNLOCK);
+    /// ```
+    #[must_use = "the function is left as soon as the guard is dropped; bind it with `let _guard`"]
+    pub fn enter(&mut self, func_id: u32) -> CallGuard<'_, N> {
+        self.push(func_id);
+        CallGuard {
+            stack: self,
+            id: SecU32::new(func_id),
+        }
+    }
+
     /// Leave a protected function: `func_id` must be on top of the stack.
     /// Latches `func_id` as the last completed call.
     pub fn pop(&mut self, func_id: u32) {
@@ -145,6 +191,62 @@ impl<const N: usize> Default for CallStack<N> {
     }
 }
 
+/// Scope guard returned by [`CallStack::enter`]: the protected function
+/// is left ([`CallStack::pop`]) when the guard is dropped.
+///
+/// It dereferences (mutably) to the [`CallStack`] it borrows, so nested
+/// protected calls take `&mut guard` where they expect `&mut CallStack`.
+/// Everything a callee pushes must be popped again before the guard is
+/// dropped, as with the explicit API; a callee's own guard guarantees it.
+///
+/// Like any `Drop`-based check, it is defeated by `core::mem::forget`
+/// (the stack then stays unbalanced and the *caller's* pop triggers).
+#[derive(Debug)]
+pub struct CallGuard<'a, const N: usize = 16> {
+    stack: &'a mut CallStack<N>,
+    id: SecU32,
+}
+
+impl<const N: usize> CallGuard<'_, N> {
+    /// Check that the guarded function is still the one executing (see
+    /// [`CallStack::expect_top`]), e.g. after a nested call returned.
+    pub fn check(&mut self) {
+        let id = self.id.get();
+        self.stack.expect_top(id);
+    }
+
+    /// Leave the protected function now. Same as dropping the guard, but
+    /// visible in the code.
+    pub fn leave(self) {}
+}
+
+impl<const N: usize> Deref for CallGuard<'_, N> {
+    type Target = CallStack<N>;
+
+    fn deref(&self) -> &CallStack<N> {
+        self.stack
+    }
+}
+
+impl<const N: usize> DerefMut for CallGuard<'_, N> {
+    fn deref_mut(&mut self) -> &mut CallStack<N> {
+        self.stack
+    }
+}
+
+impl<const N: usize> Drop for CallGuard<'_, N> {
+    fn drop(&mut self) {
+        // The crate's own tests use a panicking handler: do not turn the
+        // unwinding of a failed test into an abort.
+        #[cfg(test)]
+        if std::thread::panicking() {
+            return;
+        }
+        let id = self.id.get();
+        self.stack.pop(id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +270,102 @@ mod tests {
         cs.reset();
         cs.push(ENUM_2);
         cs.pop(ENUM_2);
+    }
+
+    fn leaf(cs: &mut CallStack, early: bool) -> u32 {
+        let mut g = cs.enter(ENUM_2);
+        g.check();
+        if early {
+            return 1;
+        }
+        g.arm(ENUM_7);
+        g.disarm_verify(ENUM_7);
+        2
+    }
+
+    fn middle(cs: &mut CallStack) -> u32 {
+        let mut g = cs.enter(ENUM_1);
+        let a = leaf(&mut g, true);
+        g.assert_ran(ENUM_2);
+        g.check();
+        let b = leaf(&mut g, false);
+        g.assert_ran(ENUM_2);
+        a + b
+    }
+
+    #[test]
+    fn guards_nest() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        assert_eq!(middle(&mut cs), 3);
+        cs.assert_ran(ENUM_1);
+
+        // guards nested in one scope, mixed with the explicit API
+        let mut outer = cs.enter(ENUM_0);
+        {
+            let mut inner = outer.enter(ENUM_1);
+            inner.check();
+            inner.push(ENUM_2);
+            inner.pop(ENUM_2);
+            inner.leave();
+        }
+        outer.assert_ran(ENUM_1);
+        outer.check();
+        drop(outer);
+        cs.assert_ran(ENUM_0);
+        // balanced: the stack is empty again
+        cs.push(ENUM_5);
+        cs.expect_top(ENUM_5);
+        cs.pop(ENUM_5);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: CallStack")]
+    fn guard_detects_unbalanced_callee() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        let mut g = cs.enter(ENUM_0);
+        g.push(ENUM_1); // a callee whose return was skipped
+        g.leave();
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: CallStack")]
+    fn guard_check_detects_wrong_function() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        let mut g = cs.enter(ENUM_0);
+        g.push(ENUM_1);
+        g.check();
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: CallStack")]
+    fn guard_detects_corrupted_slot() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        let g = cs.enter(ENUM_0);
+        g.stack.stack[0].set(ENUM_3);
+        g.leave();
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: CallStack")]
+    fn forgotten_guard_is_caught_by_caller() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        cs.push(ENUM_0);
+        core::mem::forget(cs.enter(ENUM_1));
+        cs.pop(ENUM_0);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: CallStack")]
+    fn guard_overflow() {
+        panic_on_glitch();
+        let mut cs = CallStack::<1>::new();
+        let mut g = cs.enter(ENUM_0);
+        let _g2 = g.enter(ENUM_1);
     }
 
     #[test]

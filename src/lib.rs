@@ -19,10 +19,10 @@ mod jitter;
 mod secval;
 mod volatile;
 
-pub use callstack::CallStack;
+pub use callstack::{CallGuard, CallStack};
 #[doc(hidden)]
 pub use flow::__private;
-pub use flow::{SecSwitch, StepCounter, switch_default_attack};
+pub use flow::{Counted, SecSwitch, StepCounter, Tracked, counted, switch_default_attack};
 pub use flowsig::{FlowSig, flowsig_expect, flowsig_step};
 pub use gsbool::GsBool;
 pub use handler::{

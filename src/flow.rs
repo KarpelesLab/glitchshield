@@ -10,30 +10,70 @@ use crate::volatile::barrier;
 /// Redundant `if` / `else`.
 ///
 /// ```
-/// use glitchshield::gs_if;
+/// use glitchshield::{SecU32, gs_if};
 ///
+/// // Preferred: a hardened condition (`GsBool`), never a plain `bool`.
+/// let tries = SecU32::new(2);
+/// let allowed = gs_if!((tries.eq_plain(3).not()) { true } else { false });
+/// assert!(allowed);
+///
+/// // Plain `bool` condition.
 /// let tries = 2u32;
-/// let allowed = gs_if!((tries < 3) {
-///     true
-/// } else {
-///     false
-/// });
+/// let allowed = gs_if!((tries < 3) { true } else { false });
 /// assert!(allowed);
 /// ```
 ///
-/// The condition (a plain `bool` expression, in parentheses) is evaluated
-/// **twice** and must be side-effect-free and stable. Each path re-verifies
-/// the branch decision on the complemented value, with barriers, so a
-/// glitched compare or branch is detected ([`Reason::Branch`]).
+/// The condition, in parentheses, is either a [`GsBool`] or a plain
+/// `bool` expression. The `else` block is optional. Like a regular `if`,
+/// the macro is an expression, and `return` / `break` / `continue` inside
+/// the **blocks** behave as usual.
 ///
-/// The `else` block is optional. Like a regular `if`, the macro is an
-/// expression, and `return` / `break` / `continue` inside the blocks behave
-/// as usual.
+/// # What it does
+///
+/// 1. The condition is evaluated a first time and its hardened encoding
+///    is stored in a volatile slot.
+/// 2. The condition is evaluated a **second time**, inside a closure that
+///    went through an optimizer black box, and the *complement* of its
+///    hardened encoding is stored in a second volatile slot.
+/// 3. The two slots must be exact complements ([`Reason::Branch`]), and
+///    each must hold a valid encoding, checked in its own domain
+///    ([`Reason::Bool`] for a `GsBool` condition such as
+///    [`GsBool::UNKNOWN`], [`Reason::Branch`] for a `bool` one).
+/// 4. The branch is taken on the first slot, and each path re-verifies the
+///    decision on the complemented slot, with barriers.
+///
+/// A `GsBool` condition is never converted to a `bool`: the only plain
+/// comparisons are the ones against the hardened encodings above.
+///
+/// # What it protects, and what it does not
+///
+/// * **Protected:** a skipped or inverted conditional branch, a corrupted
+///   decision value, an invalid/undecided `GsBool`.
+/// * **`GsBool` condition:** the decision is as strong as whatever
+///   produced the value ([`SecU32::eq`](crate::SecU32::eq),
+///   [`ct::eq`](crate::ct::eq), ... are dual-domain themselves). This is
+///   the form to use for security decisions.
+/// * **`bool` condition:** the comparison is redundant only in *time*.
+///   The black box makes the compiler reload the variables the condition
+///   uses and recompute it, so one glitched compare instruction is caught
+///   by the other evaluation. But both evaluations are the same
+///   computation on the same inputs, in the same domain: a fault on an
+///   input *before* the macro (or on a `bool` computed earlier and merely
+///   named here) is replayed identically, and the same glitch repeated on
+///   both compares passes. `core::hint::black_box` is also a best-effort
+///   facility: check the generated code for your target.
+///
+/// # Restrictions
+///
+/// The condition is evaluated twice, so it must be side-effect-free and
+/// stable. Its second evaluation runs in a closure, so it cannot contain
+/// `return`, `break`, `continue`, `?` or `.await` (the blocks can).
 #[macro_export]
 macro_rules! gs_if {
     (($cond:expr) $then:block else $else:block) => {{
         let __gs_c = $crate::__private::branch_decide($cond);
-        let __gs_nc = $crate::__private::branch_recheck(&__gs_c, $cond);
+        let mut __gs_nc = $crate::__private::branch_slot();
+        $crate::__private::branch_recheck(&__gs_c, &mut __gs_nc, || $cond);
         if $crate::__private::branch_taken(&__gs_c) {
             $crate::__private::branch_confirm_true(&__gs_nc);
             $then
@@ -57,32 +97,86 @@ pub mod __private {
     const TRUE: u32 = GsBool::TRUE.to_raw();
     const FALSE: u32 = GsBool::FALSE.to_raw();
 
+    mod sealed {
+        pub trait Sealed {}
+        impl Sealed for bool {}
+        impl Sealed for crate::gsbool::GsBool {}
+    }
+
+    /// What `gs_if!` accepts as a condition: `bool` or `GsBool`.
+    pub trait Condition: sealed::Sealed + Copy {
+        /// Reason reported when the encoding is neither TRUE nor FALSE.
+        const INVALID: Reason;
+        /// Hardened encoding of the condition.
+        fn raw(self) -> u32;
+        /// Complement of the hardened encoding.
+        fn raw_complement(self) -> u32;
+    }
+
+    impl Condition for bool {
+        const INVALID: Reason = Reason::Branch;
+        #[inline(always)]
+        fn raw(self) -> u32 {
+            if self { TRUE } else { FALSE }
+        }
+        #[inline(always)]
+        fn raw_complement(self) -> u32 {
+            if self { !TRUE } else { !FALSE }
+        }
+    }
+
+    impl Condition for GsBool {
+        const INVALID: Reason = Reason::Bool;
+        #[inline(always)]
+        fn raw(self) -> u32 {
+            self.to_raw()
+        }
+        #[inline(always)]
+        fn raw_complement(self) -> u32 {
+            !self.to_raw()
+        }
+    }
+
     /// Opaque volatile slot holding a branch decision.
     pub struct Slot(Volatile<u32>);
 
-    /// First evaluation of the condition.
+    /// A slot holding "no decision": fails every check until written.
     #[inline(always)]
-    pub fn branch_decide(first: bool) -> Slot {
-        Slot(Volatile::new(GsBool::from_bool(first).to_raw()))
+    pub fn branch_slot() -> Slot {
+        Slot(Volatile::new(GsBool::UNKNOWN.to_raw()))
     }
 
-    /// Second evaluation must agree; returns the complemented decision in
-    /// its own volatile slot, so the confirmations keep their own
-    /// (inverted) immediates.
+    /// First evaluation of the condition.
     #[inline(always)]
-    pub fn branch_recheck(c: &Slot, second: bool) -> Slot {
+    pub fn branch_decide<C: Condition>(first: C) -> Slot {
+        Slot(Volatile::new(first.raw()))
+    }
+
+    /// Second evaluation, stored complemented in `nc`, its own volatile
+    /// slot, so the confirmations keep their own (inverted) immediates.
+    /// It must agree with the first, and both must be valid encodings.
+    ///
+    /// The closure goes through `black_box`: the variables it captures
+    /// escape, so the compiler has to reload them and recompute the
+    /// condition instead of reusing the first result.
+    #[inline(always)]
+    pub fn branch_recheck<C: Condition>(c: &Slot, nc: &mut Slot, second: impl FnOnce() -> C) {
         barrier();
-        if GsBool::from_bool(second).to_raw() != c.0.get() {
+        let second = core::hint::black_box(second);
+        nc.0.set(second().raw_complement());
+        barrier();
+        if c.0.get() != !nc.0.get() {
             glitch_trigger(Reason::Branch);
         }
-        barrier();
-        let nc = Slot(Volatile::new(!c.0.get()));
         barrier();
         if c.0.get() != TRUE && c.0.get() != FALSE {
-            glitch_trigger(Reason::Branch);
+            glitch_trigger(C::INVALID);
         }
         barrier();
-        nc
+        if nc.0.get() != !TRUE && nc.0.get() != !FALSE {
+            glitch_trigger(C::INVALID);
+        }
+        barrier();
     }
 
     #[inline(always)]
@@ -202,6 +296,33 @@ pub fn switch_default_attack() -> ! {
 /// }
 /// steps.verify(10);
 /// ```
+///
+/// # Loop-trip recipes
+///
+/// A loop whose exit condition depends on data (`while size > 0`) is a
+/// classic short-circuit target: one glitched compare ends it early.
+/// Compute the expected trip count *before* the loop, from values the
+/// loop does not modify, count the rounds, and verify afterwards:
+///
+/// ```
+/// use glitchshield::StepCounter;
+///
+/// let data = [0u8; 70];
+/// let mut size = data.len();
+/// let expected = size.div_ceil(32) as u32; // 32-byte blocks
+///
+/// let mut steps = StepCounter::new();
+/// while size > 0 {
+///     let n = size.min(32);
+///     // ... absorb `n` bytes ...
+///     size -= n;
+///     steps.next(); // last statement of the body
+/// }
+/// steps.verify(expected);
+/// ```
+///
+/// For `for` loops, [`counted`] wraps the iterator and does the whole
+/// thing, and [`track`](Self::track) counts into an existing counter.
 #[derive(Debug)]
 pub struct StepCounter {
     count: SecU32,
@@ -229,6 +350,144 @@ impl StepCounter {
     /// counted.
     pub fn verify(&self, expected: u32) {
         assert_bool(self.count.eq_plain(expected), Reason::Step);
+    }
+
+    /// Wrap an iterator so that every item it yields counts one step.
+    ///
+    /// Nothing is verified automatically: call [`verify`](Self::verify)
+    /// afterwards. Unlike [`counted`], this allows a legitimate `break`
+    /// and one counter can accumulate the steps of several loops.
+    ///
+    /// ```
+    /// use glitchshield::StepCounter;
+    ///
+    /// let mut steps = StepCounter::new();
+    /// let mut sum = 0;
+    /// for x in steps.track([1, 2, 3]) {
+    ///     sum += x;
+    /// }
+    /// for x in steps.track(0..4) {
+    ///     sum += x;
+    /// }
+    /// steps.verify(7);
+    /// assert_eq!(sum, 12);
+    /// ```
+    pub fn track<I: IntoIterator>(&mut self, iter: I) -> Tracked<'_, I::IntoIter> {
+        Tracked {
+            inner: iter.into_iter(),
+            steps: self,
+        }
+    }
+}
+
+/// Iterator returned by [`StepCounter::track`].
+#[derive(Debug)]
+pub struct Tracked<'a, I> {
+    inner: I,
+    steps: &'a mut StepCounter,
+}
+
+impl<I: Iterator> Iterator for Tracked<'_, I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        let item = self.inner.next()?;
+        self.steps.next();
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+/// Guard a `for` loop that must run **exactly** `expected` times.
+///
+/// The returned iterator counts the items it yields in a [`StepCounter`]
+/// and records that the underlying iterator was run to exhaustion. When
+/// it is dropped, i.e. when the `for` loop is left by any path, it
+/// triggers ([`Reason::Step`]) unless the loop was exhausted *and* the
+/// count equals `expected`. A loop cut short by a glitch on its exit
+/// test, or run on a corrupted bound, is therefore detected.
+///
+/// ```
+/// use glitchshield::counted;
+///
+/// let key = [0x11u8; 16];
+/// let mut acc = 0u8;
+/// for byte in counted(&key, 16) {
+///     acc ^= byte;
+/// }
+/// assert_eq!(acc, 0);
+/// ```
+///
+/// Leaving the loop early with `break` or `return` triggers as well: use
+/// [`StepCounter::track`] when early exits are legitimate. The check
+/// proves that the loop *header* ran `expected + 1` times; it cannot see
+/// a fault inside one body.
+///
+/// Because the check lives in `Drop`, it also runs while unwinding from a
+/// panic in the loop body. With a handler that itself panics this would
+/// be a double panic; build with `panic = "abort"`, as embedded targets
+/// do, or do not panic inside guarded loops.
+pub fn counted<I: IntoIterator>(iter: I, expected: u32) -> Counted<I::IntoIter> {
+    Counted {
+        inner: iter.into_iter(),
+        steps: StepCounter::new(),
+        expected: SecU32::new(expected),
+        exhausted: SecU32::new(GsBool::FALSE.to_raw()),
+    }
+}
+
+/// Iterator returned by [`counted`]; verifies the trip count when
+/// dropped.
+#[derive(Debug)]
+pub struct Counted<I> {
+    inner: I,
+    steps: StepCounter,
+    expected: SecU32,
+    /// Raw [`GsBool`]: `TRUE` once `inner` returned `None`.
+    exhausted: SecU32,
+}
+
+impl<I> Counted<I> {
+    /// End the guarded loop explicitly (same as dropping the iterator):
+    /// triggers ([`Reason::Step`]) unless it ran exactly the expected
+    /// number of times.
+    pub fn finish(self) {}
+}
+
+impl<I: Iterator> Iterator for Counted<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        match self.inner.next() {
+            Some(item) => {
+                self.steps.next();
+                Some(item)
+            }
+            None => {
+                self.exhausted.set(GsBool::TRUE.to_raw());
+                None
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<I> Drop for Counted<I> {
+    fn drop(&mut self) {
+        // The crate's own tests use a panicking handler: do not turn the
+        // unwinding of a failed test into an abort.
+        #[cfg(test)]
+        if std::thread::panicking() {
+            return;
+        }
+        assert_bool(GsBool::from_raw(self.exhausted.get()), Reason::Step);
+        assert_bool(self.steps.count.eq(&self.expected), Reason::Step);
     }
 }
 
@@ -269,6 +528,124 @@ mod tests {
             calls == 1
         };
         gs_if!((flaky()) {});
+    }
+
+    #[test]
+    fn hardened_condition() {
+        panic_on_glitch();
+        let a = SecU32::new(5);
+        let b = SecU32::new(5);
+        assert_eq!(gs_if!((a.eq(&b)) { 1 } else { 2 }), 1);
+        assert_eq!(gs_if!((a.eq_plain(6)) { 1 } else { 2 }), 2);
+        assert_eq!(gs_if!((GsBool::TRUE & !GsBool::FALSE) { 1 } else { 2 }), 1);
+        let mut hit = false;
+        gs_if!((GsBool::TRUE) { hit = true; });
+        assert!(hit);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Bool")]
+    fn hardened_condition_unknown() {
+        panic_on_glitch();
+        let undecided = GsBool::UNKNOWN;
+        gs_if!((undecided) {});
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Bool")]
+    fn hardened_condition_corrupted() {
+        panic_on_glitch();
+        let flipped = GsBool::from_raw(GsBool::FALSE.to_raw() ^ 0x10);
+        gs_if!((flipped) {} else {});
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Branch")]
+    fn hardened_condition_unstable() {
+        panic_on_glitch();
+        let mut calls = 0;
+        let mut flaky = || {
+            calls += 1;
+            GsBool::from_bool(calls == 1)
+        };
+        gs_if!((flaky()) {});
+    }
+
+    #[test]
+    fn tracked_loops() {
+        panic_on_glitch();
+        let mut st = StepCounter::new();
+        let mut sum = 0;
+        for x in st.track(1..=4) {
+            sum += x;
+        }
+        for x in st.track([10, 20, 30]) {
+            if x == 20 {
+                break; // allowed: nothing is verified on drop
+            }
+            sum += x;
+        }
+        assert_eq!(sum, 20);
+        st.verify(6);
+    }
+
+    #[test]
+    fn counted_loop_ok() {
+        panic_on_glitch();
+        let mut sum = 0;
+        for x in counted(0..10u32, 10) {
+            sum += x;
+        }
+        assert_eq!(sum, 45);
+        for _ in counted(core::iter::empty::<u8>(), 0) {}
+        let mut it = counted([1u8, 2], 2);
+        assert_eq!(it.size_hint(), (2, Some(2)));
+        assert_eq!((it.next(), it.next(), it.next()), (Some(1), Some(2), None));
+        it.finish();
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Step")]
+    fn counted_loop_short_circuited() {
+        panic_on_glitch();
+        for x in counted(0..10u32, 10) {
+            if x == 7 {
+                break; // what a glitched exit test looks like
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Step")]
+    fn counted_loop_never_entered() {
+        panic_on_glitch();
+        let it = counted(0..10u32, 10);
+        it.finish();
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Step")]
+    fn counted_loop_corrupted_bound() {
+        panic_on_glitch();
+        // the range was built from a corrupted length
+        for _ in counted(0..9u32, 10) {}
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Step")]
+    fn counted_loop_too_long() {
+        panic_on_glitch();
+        for _ in counted(0..11u32, 10) {}
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Step")]
+    fn counted_loop_exhausted_flag_corrupted() {
+        panic_on_glitch();
+        let mut it = counted(0..0u32, 0);
+        assert_eq!(it.next(), None);
+        it.exhausted.set(GsBool::TRUE.to_raw() ^ 1);
+        it.finish();
     }
 
     #[test]
