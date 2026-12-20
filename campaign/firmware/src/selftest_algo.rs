@@ -1,4 +1,4 @@
-// Deterministic integer workload used to validate the RV32 simulator: the
+// Deterministic integer workload used to validate the CPU simulators: the
 // firmware runs it on the simulated CPU, the runner runs the very same
 // source natively, and the emitted words must match. `no_std`, no
 // dependencies, no `usize`-dependent result.

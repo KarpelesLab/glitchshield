@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Bare-metal RV32 victim firmware for the glitchshield fault-injection campaign"
+description = "Bare-metal RV32 / ARMv6-M victim firmware for the glitchshield fault-injection campaign"
 
 # Standalone on purpose: not a member of any workspace, so the published
 # root crate stays dependency-free and its `cargo test` never builds this.

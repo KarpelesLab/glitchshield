@@ -13,8 +13,8 @@ use core::ptr;
 
 use abi::*;
 
-// Reset vector: set the stack pointer, call `main`. `main` never returns;
-// the trailing loop is there so that a fault cannot run off the end.
+// RV32 reset vector: set `sp`, call `main`; a fault cannot run off the end.
+#[cfg(target_arch = "riscv32")]
 global_asm!(
     r#"
     .section .text._start, "ax"
@@ -166,15 +166,67 @@ pub fn debug_word(word: u32) {
 /// Normal end of the run.
 pub fn exit() -> ! {
     loop {
-        // SAFETY: the simulator stops on `ecall`.
-        unsafe { asm!("ecall") }
+        // SAFETY: the simulator stops on `ecall` (RV32) / `svc` (Thumb).
+        #[cfg(target_arch = "riscv32")]
+        unsafe {
+            asm!("ecall")
+        }
+        #[cfg(target_arch = "arm")]
+        unsafe {
+            asm!("svc 0")
+        }
     }
 }
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {
-        // SAFETY: the simulator reports `ebreak` as a crash.
-        unsafe { asm!("ebreak") }
+        // SAFETY: the simulator reports `ebreak` (RV32) / `bkpt` (Thumb)
+        // as a crash.
+        #[cfg(target_arch = "riscv32")]
+        unsafe {
+            asm!("ebreak")
+        }
+        #[cfg(target_arch = "arm")]
+        unsafe {
+            asm!("bkpt 0")
+        }
     }
 }
+
+// ARMv6-M: the vector table sits at the start of the flash. At reset the
+// core itself loads the stack pointer from its first word and the PC from
+// its second one, so the reset handler only calls `main`. No exception is
+// ever taken on the simulated device (a fault ends the run, `svc` is the
+// normal end): the other fourteen entries point to a trap loop and are
+// there so that the image is a well-formed Cortex-M0 image.
+#[cfg(target_arch = "arm")]
+global_asm!(
+    r#"
+    .section .vector_table, "a", %progbits
+    .globl __vector_table
+    .type __vector_table, %object
+__vector_table:
+    .word _stack_top
+    .word _start
+    .rept 14
+    .word _trap
+    .endr
+    .size __vector_table, . - __vector_table
+
+    .section .text._start, "ax", %progbits
+    .globl _start
+    .type _start, %function
+    .thumb_func
+_start:
+    bl main
+1:  b 1b
+    .size _start, . - _start
+
+    .type _trap, %function
+    .thumb_func
+_trap:
+    b _trap
+    .size _trap, . - _trap
+"#
+);
