@@ -1,5 +1,10 @@
 # glitchshield
 
+[![CI](https://github.com/KarpelesLab/glitchshield/actions/workflows/ci.yml/badge.svg)](https://github.com/KarpelesLab/glitchshield/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/glitchshield.svg)](https://crates.io/crates/glitchshield)
+[![docs.rs](https://img.shields.io/docsrs/glitchshield)](https://docs.rs/glitchshield)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
+
 A `no_std` Rust library that hardens embedded applications against
 **fault-injection (glitch) attacks** — voltage, clock, EM or laser faults
 that flip bits or skip instructions — plus constant-time primitives against
