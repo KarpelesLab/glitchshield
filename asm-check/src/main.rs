@@ -170,6 +170,16 @@ fn evaluate(check: &Check, arch: Arch, m: &Metrics) -> Result<(), String> {
     match *check {
         Check::Guards(min) => at_least("guards on the trigger path", m.trigger_edges, min),
         Check::Loads(min) => at_least("words loaded from memory", m.loads, min),
+        Check::Stores(min) => at_least("words stored to memory", m.stores, min),
+        Check::OrderedCompares(min) => at_least("ordering comparisons", m.ordered_compares, min),
+        Check::GuardForms(min) => at_least(
+            &format!(
+                "distinct guard shapes ({})",
+                m.guard_forms.iter().cloned().collect::<Vec<_>>().join(" ")
+            ),
+            m.guard_forms.len() as u32,
+            min,
+        ),
         Check::IndirectCalls(min) => at_least("indirect calls", m.indirect_calls, min),
         Check::CondBranches(min) => at_least("conditional branches", m.cond_branches, min),
         Check::SelfLoops(min) => at_least("containment loops", m.self_loops, min),
@@ -203,6 +213,18 @@ fn check_row(row: &Row, arch: Arch, listing: &Listing) -> (Option<Metrics>, Vec<
     };
     let metrics = listing.closure(name);
     let mut violations = Vec::new();
+    let expects_indirect = row.checks.iter().any(|check| match check {
+        Check::IndirectCalls(_) => true,
+        Check::On(_, check) => matches!(check, Check::IndirectCalls(_)),
+        _ => false,
+    });
+    if metrics.indirect_calls > 0 && !expects_indirect {
+        violations.push(format!(
+            "{} unresolved indirect call(s): the callee is missing from the measures \
+             (teach src/asm.rs to resolve it, or expect it with `IndirectCalls`)",
+            metrics.indirect_calls
+        ));
+    }
     for check in row.checks {
         if let Err(e) = evaluate(check, arch, &metrics) {
             violations.push(e);
@@ -251,8 +273,15 @@ fn main() -> ExitCode {
                 println!("== {config}  ({})", path.display());
                 if options.report {
                     println!(
-                        "   {:<28} {:>6} {:>6} {:>6} {:>5} {:>5}",
-                        "function", "guards", "loads", "condbr", "icall", "loops"
+                        "   {:<30} {:>6} {:>5} {:>6} {:>6} {:>5} {:>5} {:>5}  guard shapes",
+                        "function",
+                        "guards",
+                        "loads",
+                        "stores",
+                        "condbr",
+                        "ordcm",
+                        "icall",
+                        "loops"
                     );
                 }
                 let mut config_failures = 0;
@@ -265,16 +294,19 @@ fn main() -> ExitCode {
                     if options.report {
                         match &metrics {
                             Some(m) => println!(
-                                "   {:<28} {:>6} {:>6} {:>6} {:>5} {:>5}  {}",
+                                "   {:<30} {:>6} {:>5} {:>6} {:>6} {:>5} {:>5} {:>5}  {}  {}",
                                 row.func,
                                 m.trigger_edges,
                                 m.loads,
+                                m.stores,
                                 m.cond_branches,
+                                m.ordered_compares,
                                 m.indirect_calls,
                                 m.self_loops,
-                                if violations.is_empty() { "ok" } else { "FAIL" }
+                                if violations.is_empty() { "ok" } else { "FAIL" },
+                                m.guard_forms.iter().cloned().collect::<Vec<_>>().join(" "),
                             ),
-                            None => println!("   {:<28} (not found)  FAIL", row.func),
+                            None => println!("   {:<30} (not found)  FAIL", row.func),
                         }
                     }
                     for violation in &violations {

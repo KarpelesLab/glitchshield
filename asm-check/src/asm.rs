@@ -58,8 +58,24 @@ pub struct Metrics {
     /// Words loaded from memory (a 64-bit `ldrd` counts for two),
     /// excluding literal pools and the restoring of saved registers.
     pub loads: u32,
-    /// Calls through a register.
+    /// Calls through a register whose target could not be resolved. The
+    /// callee is NOT part of the measures, so any such call makes them an
+    /// undercount (see `Check::IndirectCalls`).
     pub indirect_calls: u32,
+    /// Words stored to memory (a 64-bit `strd` counts for two), excluding
+    /// the saving of registers in the prologue. Volatile slots show up
+    /// here.
+    pub stores: u32,
+    /// Ordering comparisons (`<`, `<=`, ... as opposed to equality):
+    /// RISC-V `slt*` and `blt`/`bge`-family branches, ARM conditional
+    /// branches and IT blocks on an ordering condition.
+    pub ordered_compares: u32,
+    /// Distinct "shapes" of the guards (see [`Metrics::trigger_edges`]):
+    /// the kind of test and the instructions that produced what it tests,
+    /// e.g. `eq[li,xor]` (a XOR against a constant) and `eq[lw,lw]` (two
+    /// loaded words). Two passes of a check that compile to the same
+    /// instruction sequence have the same shape.
+    pub guard_forms: BTreeSet<String>,
     /// Unconditional jumps to the start of their own block (`1: j 1b`):
     /// containment loops.
     pub self_loops: u32,
@@ -76,6 +92,9 @@ impl Metrics {
         self.trigger_calls += weight * other.trigger_calls;
         self.loads += weight * other.loads;
         self.indirect_calls += weight * other.indirect_calls;
+        self.stores += weight * other.stores;
+        self.ordered_compares += weight * other.ordered_compares;
+        self.guard_forms.extend(other.guard_forms.iter().cloned());
         self.self_loops += weight * other.self_loops;
         self.consts.extend(&other.consts);
         for (sym, n) in &other.calls {
@@ -364,7 +383,9 @@ fn classify(arch: Arch, insn: &Insn) -> Flow {
                 },
                 "jalr" => Flow::Indirect { tail: false },
                 "ret" => Flow::Return,
-                "jr" if last() == "ra" => Flow::Return,
+                // `t0` is the alternate link register: the return of an
+                // outlined function (`call t0, OUTLINED_FUNCTION_0`)
+                "jr" if matches!(last().as_str(), "ra" | "t0") => Flow::Return,
                 "jr" => Flow::Indirect { tail: true },
                 _ => Flow::None,
             }
@@ -457,6 +478,15 @@ fn loaded_words(arch: Arch, insn: &Insn, epilogue: bool) -> u32 {
             }
         }
         Arch::Arm => {
+            // load multiple (`ldm r1!, {r2, r3}`), unless it is a return
+            if m.starts_with("ldm") {
+                let list = insn.operands.last().map(String::as_str).unwrap_or("");
+                return if list.contains("pc") {
+                    0
+                } else {
+                    list.split(',').count() as u32
+                };
+            }
             if !m.starts_with("ldr") {
                 return 0;
             }
@@ -574,6 +604,198 @@ fn collect_consts(
     }
 }
 
+/// Mnemonic without the RISC-V `c.` prefix or the ARM `.w` / `.n` suffix.
+fn base_mnemonic(mnemonic: &str) -> &str {
+    let m = mnemonic.strip_prefix("c.").unwrap_or(mnemonic);
+    m.strip_suffix(".w")
+        .or_else(|| m.strip_suffix(".n"))
+        .unwrap_or(m)
+}
+
+/// ARM condition code suffix of `m` after `stem`, if `m` is `stem<cc>`.
+fn arm_cond<'a>(m: &'a str, stem: &str) -> Option<&'a str> {
+    m.strip_prefix(stem).filter(|cc| ARM_CONDS.contains(cc))
+}
+
+const ARM_ORDERING: [&str; 10] = ["cs", "hs", "cc", "lo", "hi", "ls", "ge", "lt", "gt", "le"];
+
+/// See [`Metrics::ordered_compares`].
+fn is_ordered_compare(arch: Arch, insn: &Insn) -> bool {
+    let m = base_mnemonic(&insn.mnemonic);
+    match arch {
+        Arch::RiscV => {
+            m.starts_with("slt")
+                || (RISCV_COND_BRANCHES.contains(&m)
+                    && !matches!(m, "beq" | "bne" | "beqz" | "bnez"))
+        }
+        Arch::Arm => {
+            let it_block =
+                m.starts_with("it") && m.len() <= 4 && m[1..].chars().all(|c| c == 't' || c == 'e');
+            if it_block {
+                insn.operands
+                    .first()
+                    .is_some_and(|cc| ARM_ORDERING.contains(&cc.as_str()))
+            } else {
+                m.len() == 3 && arm_cond(m, "b").is_some_and(|cc| ARM_ORDERING.contains(&cc))
+            }
+        }
+    }
+}
+
+/// Whether the instruction is part of a prologue (stack adjustment and
+/// saving of registers), for [`Metrics::stores`].
+fn is_prologue(arch: Arch, insn: &Insn) -> bool {
+    let m = base_mnemonic(&insn.mnemonic);
+    let op = |i: usize| insn.operands.get(i).map(String::as_str).unwrap_or("");
+    match arch {
+        Arch::RiscV => {
+            (matches!(m, "addi" | "addi16sp") && op(0) == "sp" && op(1) == "sp")
+                || (matches!(m, "sw" | "sd" | "swsp" | "sdsp")
+                    && insn.operands.last().is_some_and(|o| o.ends_with("(sp)"))
+                    && (op(0) == "ra"
+                        || op(0)
+                            .strip_prefix('s')
+                            .is_some_and(|n| n.parse::<u8>().is_ok())))
+        }
+        Arch::Arm => {
+            m == "push"
+                || (m.starts_with("str") && insn.operands.last().is_some_and(|o| o.ends_with('!')))
+                || (matches!(m, "mov" | "add" | "sub") && matches!(op(0), "r7" | "sp" | "r11"))
+        }
+    }
+}
+
+/// Number of words an instruction stores to memory (see
+/// [`Metrics::stores`]).
+fn stored_words(arch: Arch, insn: &Insn, in_prologue: bool) -> u32 {
+    let m = base_mnemonic(&insn.mnemonic);
+    // store multiple (`stm r0!, {r1, r2}`)
+    if arch == Arch::Arm && m.starts_with("stm") {
+        let list = insn.operands.last().map(String::as_str).unwrap_or("");
+        return list.split(',').count() as u32;
+    }
+    let is_store = match arch {
+        Arch::RiscV => matches!(m, "sw" | "sh" | "sb" | "sd" | "swsp" | "sdsp"),
+        Arch::Arm => m.starts_with("str"),
+    };
+    if !is_store || (in_prologue && is_prologue(arch, insn)) {
+        return 0;
+    }
+    // ARM: saving a register with a pre-indexed store, anywhere
+    if arch == Arch::Arm && insn.operands.last().is_some_and(|o| o.ends_with('!')) {
+        return 0;
+    }
+    if m.starts_with("strd") { 2 } else { 1 }
+}
+
+/// Whether the first operand of a (non control-flow) instruction is a
+/// register it writes.
+fn writes_first_operand(arch: Arch, m: &str) -> bool {
+    match arch {
+        Arch::RiscV => !matches!(m, "sw" | "sh" | "sb" | "sd" | "swsp" | "sdsp" | "nop"),
+        Arch::Arm => {
+            !(m.starts_with("str")
+                || m.starts_with("stm")
+                || m.starts_with("ldm")
+                || m.starts_with("cmp")
+                || m.starts_with("cmn")
+                || m.starts_with("tst")
+                || m.starts_with("teq")
+                || m.starts_with("push")
+                || m.starts_with("pop")
+                || m.starts_with("it")
+                || m.starts_with("dmb")
+                || m == "nop")
+        }
+    }
+}
+
+fn def_of(defs: &BTreeMap<String, String>, operand: &str) -> String {
+    if operand == "zero" {
+        "zero".to_string()
+    } else if operand.starts_with('#') {
+        "imm".to_string()
+    } else {
+        defs.get(operand)
+            .cloned()
+            .unwrap_or_else(|| "?".to_string())
+    }
+}
+
+/// ARM: what the condition flags hold after `insn`, if it sets them.
+fn arm_flags(insn: &Insn, defs: &BTreeMap<String, String>) -> Option<String> {
+    let m = base_mnemonic(&insn.mnemonic);
+    let compare = ["cmp", "cmn", "tst", "teq"]
+        .iter()
+        .any(|c| m.starts_with(c));
+    if compare {
+        let mut operands: Vec<String> = insn.operands.iter().map(|o| def_of(defs, o)).collect();
+        operands.sort();
+        return Some(format!("{}[{}]", &m[..3], operands.join(",")));
+    }
+    // flag-setting ALU instructions (`adds`, `eors`, ... and, in Thumb-1,
+    // nearly everything)
+    let sets = m.len() >= 4
+        && m.ends_with('s')
+        && [
+            "add", "sub", "eor", "and", "orr", "bic", "mvn", "lsl", "lsr", "asr", "rsb", "neg",
+            "mul", "mov", "adc", "sbc", "ror",
+        ]
+        .iter()
+        .any(|stem| m.starts_with(stem));
+    // what was added/shifted matters: `eors` then `adds #1` is the
+    // "XOR is all-ones" test
+    sets.then(|| {
+        let src = insn
+            .operands
+            .get(1)
+            .map(|o| def_of(defs, o))
+            .unwrap_or_default();
+        let dst = insn
+            .operands
+            .first()
+            .map(|o| def_of(defs, o))
+            .unwrap_or_default();
+        format!("{m}[{dst},{src}]")
+    })
+}
+
+/// Shape of the test a conditional branch makes (see
+/// [`Metrics::guard_forms`]).
+fn guard_form(arch: Arch, insn: &Insn, defs: &BTreeMap<String, String>, flags: &str) -> String {
+    let m = base_mnemonic(&insn.mnemonic);
+    match arch {
+        Arch::RiscV => {
+            let kind = match m {
+                "beq" | "bne" | "beqz" | "bnez" => "eq",
+                other => other,
+            };
+            // all but the last operand (the target) are registers
+            let n = insn.operands.len().saturating_sub(1);
+            let mut operands: Vec<String> =
+                insn.operands[..n].iter().map(|o| def_of(defs, o)).collect();
+            if n == 1 {
+                operands.push("zero".to_string());
+            }
+            operands.sort();
+            format!("{kind}[{}]", operands.join(","))
+        }
+        Arch::Arm => {
+            if matches!(m, "cbz" | "cbnz") {
+                let reg = insn.operands.first().map(String::as_str).unwrap_or("");
+                return format!("eq[{},zero]", def_of(defs, reg));
+            }
+            let cc = ARM_CONDS
+                .iter()
+                .find(|cc| m.ends_with(*cc))
+                .copied()
+                .unwrap_or("?");
+            let kind = if matches!(cc, "eq" | "ne") { "eq" } else { cc };
+            format!("{kind}<-{flags}")
+        }
+    }
+}
+
 /// Terminator of a basic block.
 #[derive(Debug)]
 enum Term {
@@ -588,6 +810,8 @@ enum Term {
 #[derive(Debug)]
 struct Block {
     labels: Vec<String>,
+    /// Shape of the conditional branch ending the block.
+    form: String,
     /// Contains a call to a trigger symbol.
     triggers: bool,
     term: Term,
@@ -599,6 +823,7 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
     let mut blocks = Vec::new();
     let new_block = || Block {
         labels: Vec::new(),
+        form: String::new(),
         triggers: false,
         term: Term::Fallthrough,
     };
@@ -617,6 +842,11 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
         }
     }
     let mut reg_syms: BTreeMap<&str, &str> = BTreeMap::new();
+    // mnemonic of the instruction that last wrote each register
+    let mut defs: BTreeMap<String, String> = BTreeMap::new();
+    // ARM: what last set the condition flags
+    let mut flags = String::from("?");
+    let mut in_prologue = true;
 
     for (at, line) in lines.iter().enumerate() {
         match line {
@@ -642,9 +872,26 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
                         block.triggers = true;
                     }
                 };
+                let op = |i: usize| insn.operands.get(i).map(String::as_str).unwrap_or("");
+                let m = base_mnemonic(&insn.mnemonic);
+                metrics.stores += stored_words(arch, insn, in_prologue);
+                in_prologue &= is_prologue(arch, insn);
+                if is_ordered_compare(arch, insn) {
+                    metrics.ordered_compares += 1;
+                }
+
                 let mut flow = classify(arch, insn);
+                // shape of the test, should this be a conditional branch
+                let form = guard_form(arch, insn, &defs, &flags);
+                // ARM: the flags as this instruction leaves them (computed
+                // before the register tracking below forgets its inputs)
+                let new_flags = match arch {
+                    Arch::Arm => arm_flags(insn, &defs),
+                    Arch::RiscV => None,
+                };
+
                 if arch == Arch::Arm {
-                    let op = |i: usize| insn.operands.get(i).map(String::as_str).unwrap_or("");
+                    // calls through a pointer from the literal pool
                     match (&flow, reg_syms.get(op(0))) {
                         (Flow::Indirect { tail }, Some(sym)) => {
                             flow = Flow::Call {
@@ -655,20 +902,76 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
                         (Flow::CondIndirect, Some(sym)) => flow = Flow::CondCall(sym.to_string()),
                         _ => {}
                     }
-                    if insn.mnemonic.starts_with("ldr") && insn.operands.len() == 2 {
-                        match pool_syms.get(op(1)) {
-                            Some(sym) => reg_syms.insert(op(0), sym),
-                            None => reg_syms.remove(op(0)),
-                        };
-                    } else if insn.mnemonic.starts_with("mov") || insn.mnemonic.starts_with("pop") {
-                        reg_syms.remove(op(0));
+                }
+                let is_call = matches!(
+                    flow,
+                    Flow::Call { .. }
+                        | Flow::CondCall(_)
+                        | Flow::Indirect { .. }
+                        | Flow::CondIndirect
+                );
+                if is_call {
+                    // caller-saved registers do not survive a call
+                    let scratch: &[&str] = match arch {
+                        Arch::Arm => &["r0", "r1", "r2", "r3", "r12", "ip", "lr"],
+                        Arch::RiscV => &[
+                            "ra", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "a0", "a1", "a2", "a3",
+                            "a4", "a5", "a6", "a7",
+                        ],
+                    };
+                    for reg in scratch {
+                        reg_syms.remove(reg);
+                        defs.insert(reg.to_string(), "call".to_string());
                     }
+                    if arch == Arch::Arm {
+                        flags = match &flow {
+                            Flow::Call { sym, .. } | Flow::CondCall(sym) => format!("call:{sym}"),
+                            _ => "call".to_string(),
+                        };
+                    }
+                } else if flow == Flow::None && writes_first_operand(arch, m) {
+                    // track what each register holds
+                    let copies = matches!(m, "mov" | "movs" | "mv") && insn.operands.len() == 2;
+                    let pool = arch == Arch::Arm
+                        && m.starts_with("ldr")
+                        && insn.operands.len() == 2
+                        && !op(1).starts_with('[');
+                    match (copies, pool) {
+                        (true, _) => {
+                            match reg_syms.get(op(1)).copied() {
+                                Some(sym) => reg_syms.insert(op(0), sym),
+                                None => reg_syms.remove(op(0)),
+                            };
+                            // a copy is transparent for the shape of a test
+                            let def = defs.get(op(1)).cloned().unwrap_or_else(|| "?".to_string());
+                            defs.insert(op(0).to_string(), def);
+                        }
+                        (_, true) => {
+                            match pool_syms.get(op(1)) {
+                                Some(sym) => reg_syms.insert(op(0), sym),
+                                None => reg_syms.remove(op(0)),
+                            };
+                            defs.insert(op(0).to_string(), "pool".to_string());
+                        }
+                        _ => {
+                            reg_syms.remove(op(0));
+                            defs.insert(op(0).to_string(), m.to_string());
+                            if m.starts_with("ldrd") {
+                                reg_syms.remove(op(1));
+                                defs.insert(op(1).to_string(), m.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(new_flags) = new_flags.filter(|_| !is_call) {
+                    flags = new_flags;
                 }
                 let term = match flow {
                     Flow::None => None,
                     Flow::Cond(target) => {
                         metrics.cond_branches += 1;
                         if is_local_label(&target) {
+                            block.form = form;
                             Some(Term::Cond(target))
                         } else {
                             // conditional tail call
@@ -676,6 +979,7 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
                             if is_trigger_symbol(&target) {
                                 metrics.trigger_calls += 1;
                                 direct_edges += 1;
+                                metrics.guard_forms.insert(form);
                             }
                             None
                         }
@@ -686,6 +990,7 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
                         if is_trigger_symbol(&sym) {
                             metrics.trigger_calls += 1;
                             direct_edges += 1;
+                            metrics.guard_forms.insert(form);
                         }
                         None
                     }
@@ -707,6 +1012,7 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
                     Flow::CondReturn => {
                         metrics.cond_branches += 1;
                         // the "taken" successor is outside the function
+                        block.form = form;
                         Some(Term::Cond(String::new()))
                     }
                 };
@@ -761,6 +1067,7 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
                 let fallthrough = bound.get(i + 1).copied().unwrap_or(false);
                 if taken || fallthrough {
                     metrics.trigger_edges += 1;
+                    metrics.guard_forms.insert(b.form.clone());
                 }
             }
             Term::Jump(target) if b.labels.iter().any(|l| l == target) => {
@@ -947,6 +1254,103 @@ inner:
         assert!(listing.find("nothing").is_err());
     }
 
+    /// Two passes compiled to the same sequence have one shape; a pass
+    /// through a volatile slot has another. Stores and ordering compares.
+    #[test]
+    fn guard_shapes_stores_and_ordering() {
+        let same = "
+	.type	f,@function
+f:
+	addi	sp, sp, -16
+	sw	ra, 12(sp)
+	li	a1, -1
+	lw	a2, 0(a0)
+	lw	a3, 4(a0)
+	xor	a2, a2, a3
+	bne	a2, a1, .LBB1_3
+	lw	a2, 0(a0)
+	lw	a0, 4(a0)
+	xor	a0, a0, a2
+	bne	a0, a1, .LBB1_3
+	ret
+.LBB1_3:
+	call	glitchshield7handler14glitch_trigger
+	.size	f, .Lend-f
+";
+        let m = Listing::parse(Arch::RiscV, same).closure("f");
+        assert_eq!(m.trigger_edges, 2);
+        assert_eq!(m.guard_forms.len(), 1, "{:?}", m.guard_forms);
+        assert_eq!(m.stores, 0);
+
+        let distinct = "
+	.type	f,@function
+f:
+	addi	sp, sp, -16
+	li	a1, -1
+	lw	a2, 0(a0)
+	lw	a3, 4(a0)
+	xor	a2, a2, a3
+	bne	a2, a1, .LBB1_3
+	lw	a2, 0(a0)
+	lw	a0, 4(a0)
+	not	a2, a2
+	sw	a2, 12(sp)
+	lw	a2, 12(sp)
+	bne	a2, a0, .LBB1_3
+	sltu	a0, a0, a1
+	bltu	a0, a1, .LBB1_2
+.LBB1_2:
+	ret
+.LBB1_3:
+	call	glitchshield7handler14glitch_trigger
+	.size	f, .Lend-f
+";
+        let m = Listing::parse(Arch::RiscV, distinct).closure("f");
+        let forms: Vec<&str> = m.guard_forms.iter().map(String::as_str).collect();
+        assert_eq!(forms, ["eq[li,xor]", "eq[lw,lw]"]);
+        assert_eq!(m.stores, 1);
+        assert_eq!(m.ordered_compares, 2);
+
+        let arm = "
+	.type	f,%function
+f:
+	push	{r7, lr}
+	str	r11, [sp, #-4]!
+	ldrd	r1, r2, [r0]
+	eors	r1, r2
+	adds	r1, #1
+	bne	.LBB1_3
+	ldrd	r1, r2, [r0]
+	mvns	r1, r1
+	str	r1, [sp, #4]
+	ldr	r1, [sp, #4]
+	cmp	r1, r2
+	bne	.LBB1_3
+	cmp	r0, r1
+	itt	hi
+	movwhi	r0, #1
+	movthi	r0, #2
+	cmp	r0, r1
+	bls	.LBB1_3
+	bx	lr
+.LBB1_3:
+	bl	glitchshield7handler14glitch_trigger
+	.size	f, .Lend-f
+";
+        let m = Listing::parse(Arch::Arm, arm).closure("f");
+        let forms: Vec<&str> = m.guard_forms.iter().map(String::as_str).collect();
+        assert_eq!(
+            forms,
+            [
+                "eq<-adds[eors,imm]",
+                "eq<-cmp[ldr,ldrd]",
+                "ls<-cmp[ldr,movthi]"
+            ]
+        );
+        assert_eq!(m.stores, 1);
+        assert_eq!(m.ordered_compares, 2);
+    }
+
     #[test]
     fn arm_conditional_call_and_mnemonics() {
         let insn = |m: &str, ops: &[&str]| Insn {
@@ -968,6 +1372,12 @@ inner:
         assert_eq!(load("ldr", &["r11", "[sp]", "#4"]), 0);
         assert_eq!(load("ldrd", &["r1", "r0", "[r5, #128]"]), 2);
         assert_eq!(load("ldrne", &["r3", "[sp]"]), 1);
+        assert_eq!(load("ldm", &["r1!", "{r2, r3}"]), 2);
+        assert_eq!(load("ldm", &["sp!", "{r4, pc}"]), 0);
+        let store = |m: &str, ops: &[&str]| stored_words(Arch::Arm, &insn(m, ops), false);
+        assert_eq!(store("stm", &["r0!", "{r1, r2}"]), 2);
+        assert_eq!(store("strd", &["r4", "r1", "[r0]"]), 2);
+        assert_eq!(store("str", &["r11", "[sp, #-4]!"]), 0);
 
         // a call through a pointer from the literal pool is a direct call
         let text = "
@@ -988,6 +1398,31 @@ g:
 ";
         let m = Listing::parse(Arch::Arm, text).closure("f");
         assert_eq!((m.calls_to("g"), m.indirect_calls, m.loads), (2, 0, 2));
+
+        // ... also after a register copy and across several calls; a call
+        // through anything else stays unresolved, and is counted as such
+        let text = "
+	.type	f,%function
+f:
+	ldr	r5, .LCPI1_0
+	blx	r5
+	mov	r1, r5
+	blx	r1
+	blx	r1
+	ldr	r5, [r0]
+	blx	r5
+	bx	lr
+.LCPI1_0:
+	.long	g
+	.size	f, .Lend-f
+	.type	g,%function
+g:
+	bx	lr
+	.size	g, .Lend-g
+";
+        let m = Listing::parse(Arch::Arm, text).closure("f");
+        // the third call is through r1, which the second call clobbered
+        assert_eq!((m.calls_to("g"), m.indirect_calls), (2, 2));
 
         // a conditional return that falls into the trigger is a guard
         let text = "

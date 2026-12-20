@@ -15,8 +15,18 @@
 
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
-    CallStack, FlowSig, GsBool, SecSwitch, SecU32, StepCounter, ct, gs_if, switch_default_attack,
+    CallStack, FlowSig, GsBool, SecState, SecSwitch, SecU32, SecU32Dual, SecU64, StepCounter,
+    counted, ct, gs_enum, gs_if, range_check, switch_default_attack,
 };
+
+gs_enum! {
+    /// State machine used by the `SecState` probes.
+    pub enum Lock {
+        Locked,
+        Unlocked,
+        Wiped,
+    }
+}
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
@@ -74,6 +84,16 @@ pub extern "C" fn gs_probe_bool_or(a: u32, b: u32) -> u32 {
     GsBool::from_raw(a).or(GsBool::from_raw(b)).to_raw()
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_bool_xor(a: u32, b: u32) -> u32 {
+    GsBool::from_raw(a).xor(GsBool::from_raw(b)).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_bool_equals(a: u32, b: u32) -> u32 {
+    GsBool::from_raw(a).equals(GsBool::from_raw(b)).to_raw()
+}
+
 // ---------------------------------------------------------------- SecU32
 
 #[unsafe(no_mangle)]
@@ -111,6 +131,58 @@ pub extern "C" fn gs_probe_secu32_add(out: &mut SecU32, a: &SecU32, b: &SecU32) 
     *out = a.add(b);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_add_plain(out: &mut SecU32, a: &SecU32, plain: u32) {
+    *out = a.add_plain(plain);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_lt(a: &SecU32, b: &SecU32) -> u32 {
+    a.lt(b).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_le(a: &SecU32, b: &SecU32) -> u32 {
+    a.le(b).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_lt_plain(a: &SecU32, plain: u32) -> u32 {
+    a.lt_plain(plain).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_in_range(addr: &SecU32, size: u32, base: u32, limit: u32) -> u32 {
+    addr.in_range(size, base, limit).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_range_check(addr: usize, size: usize, base: usize, limit: usize) -> u32 {
+    range_check(addr, size, base, limit).to_raw()
+}
+
+// ---------------------------------------------------- SecU64, SecU32Dual
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu64_verify(v: &SecU64) {
+    v.verify();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu64_add(out: &mut SecU64, a: &SecU64, b: &SecU64) {
+    *out = a.add(b);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32dual_verify(v: &SecU32Dual) {
+    v.verify();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32dual_get(v: &SecU32Dual) -> u32 {
+    v.get()
+}
+
 // -------------------------------------------------------------------- ct
 
 #[unsafe(no_mangle)]
@@ -128,6 +200,21 @@ pub extern "C" fn gs_probe_ct_select_u32(cond: u32, if_true: u32, if_false: u32)
     ct::select_u32(GsBool::from_raw(cond), if_true, if_false)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_ct_eq_u64(a: u64, b: u64) -> u32 {
+    ct::eq_u64(a, b).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_ct_select_bytes(cond: u32, out: &mut [u8], t: &[u8], f: &[u8]) {
+    ct::select_bytes(GsBool::from_raw(cond), out, t, f);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_ct_cond_copy(cond: u32, dst: &mut [u8], src: &[u8]) {
+    ct::cond_copy(GsBool::from_raw(cond), dst, src);
+}
+
 // ------------------------------------------------------------------ flow
 
 /// `gs_if!` on a condition read from protected storage (the recommended
@@ -141,10 +228,10 @@ pub extern "C" fn gs_probe_if_secu32(tries: &SecU32, max: &SecU32) -> u32 {
     })
 }
 
-/// `gs_if!` on plain register values: the two evaluations of the
-/// condition are the same pure expression and fold into one compare (a
-/// documented weakness). The confirmations on the volatile decision slots
-/// must survive nevertheless.
+/// `gs_if!` on plain register values. The condition is an ORDERING
+/// comparison on purpose: every guard of the macro is an equality test,
+/// so the ordering comparisons of the listing are exactly the evaluations
+/// of the condition, and there must be two of them.
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_if_plain(a: u32, b: u32) -> u32 {
     gs_if!((a <= b) {
@@ -152,6 +239,27 @@ pub extern "C" fn gs_probe_if_plain(a: u32, b: u32) -> u32 {
     } else {
         0x2222_2222
     })
+}
+
+/// `gs_if!` on a hardened condition: never converted to a `bool`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_if_gsbool(cond: u32) -> u32 {
+    gs_if!((GsBool::from_raw(cond)) {
+        0x1111_1111
+    } else {
+        0x2222_2222
+    })
+}
+
+/// A `for` loop guarded by `counted`: the trip count is verified when the
+/// iterator is dropped.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_counted(data: &[u8], expected: u32) -> u32 {
+    let mut acc = 0u32;
+    for byte in counted(data, expected) {
+        acc = acc.wrapping_add(*byte as u32);
+    }
+    acc
 }
 
 #[unsafe(no_mangle)]
@@ -197,6 +305,30 @@ pub extern "C" fn gs_probe_callstack_push(cs: &mut CallStack, func_id: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_callstack_pop(cs: &mut CallStack, func_id: u32) {
     cs.pop(func_id);
+}
+
+/// `enter` pushes, `check` re-reads the top, dropping the guard pops.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_callstack_enter(cs: &mut CallStack, func_id: u32) {
+    let mut guard = cs.enter(func_id);
+    guard.check();
+}
+
+// -------------------------------------------------------------- SecState
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_is(state: &SecState<Lock>) -> u32 {
+    state.is(Lock::Unlocked).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_expect(state: &SecState<Lock>) {
+    state.expect(Lock::Unlocked);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_transition(state: &mut SecState<Lock>) {
+    state.transition(Lock::Locked, Lock::Unlocked);
 }
 
 // --------------------------------------------------------------- flowsig
