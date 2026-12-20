@@ -1,14 +1,71 @@
 # glitchshield campaign baseline.
-# Successful SINGLE faults (model a, one skipped instruction, plus model c,
-# one flipped instruction bit) on the pin_protected firmware, per build
-# configuration. The gate fails when a configuration exceeds its line.
-# A missing line means 0. The goal is to bring every line to 0.
+# Distinct successful SINGLE faults (model a, one skipped instruction, plus
+# model c, one flipped instruction bit; a fault that succeeds on several
+# inputs counts once) per gated firmware image and build configuration:
+#   <image> <configuration> = <count>
+# The gate fails when a line is exceeded. A missing line means 0.
+# The goal is to bring every line to 0.
 # Measured with rustc 1.100.0 (0ef1bc386 2026-11-09) for riscv32imc-unknown-none-elf.
-0 = 1
-1 = 0
-2 = 0
-3 = 0
-s = 0
-z = 0
-3+lto = 0
-s+lto = 0
+
+pin_protected_basic 0 = 9
+pin_protected_basic 1 = 14
+pin_protected_basic 2 = 15
+pin_protected_basic 3 = 15
+pin_protected_basic s = 21
+pin_protected_basic z = 26
+pin_protected_basic 3+lto = 16
+pin_protected_basic s+lto = 0
+
+pin_protected 0 = 9
+pin_protected 1 = 13
+pin_protected 2 = 14
+pin_protected 3 = 15
+pin_protected s = 14
+pin_protected z = 12
+pin_protected 3+lto = 20
+pin_protected s+lto = 0
+
+retry_protected 0 = 15
+retry_protected 1 = 7
+retry_protected 2 = 7
+retry_protected 3 = 5
+retry_protected s = 7
+retry_protected z = 18
+retry_protected 3+lto = 9
+retry_protected s+lto = 0
+
+fsm_protected 0 = 12
+fsm_protected 1 = 33
+fsm_protected 2 = 4
+fsm_protected 3 = 4
+fsm_protected s = 15
+fsm_protected z = 1
+fsm_protected 3+lto = 7
+fsm_protected s+lto = 2
+
+bounds_protected 0 = 0
+bounds_protected 1 = 0
+bounds_protected 2 = 0
+bounds_protected 3 = 0
+bounds_protected s = 0
+bounds_protected z = 0
+bounds_protected 3+lto = 0
+bounds_protected s+lto = 0
+
+loop_protected 0 = 181
+loop_protected 1 = 97
+loop_protected 2 = 0
+loop_protected 3 = 0
+loop_protected s = 83
+loop_protected z = 86
+loop_protected 3+lto = 1
+loop_protected s+lto = 0
+
+select_protected 0 = 91
+select_protected 1 = 21
+select_protected 2 = 20
+select_protected 3 = 20
+select_protected s = 25
+select_protected z = 24
+select_protected 3+lto = 16
+select_protected s+lto = 11

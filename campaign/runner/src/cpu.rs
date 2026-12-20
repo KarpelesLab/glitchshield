@@ -322,14 +322,98 @@ pub fn disasm(raw: u32, pc: u32) -> String {
 /// Why the machine stopped by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
-    /// The firmware performed the protected action.
-    Unlock,
+    /// The attacker's goal was reached (see [`Goal`]).
+    Goal(Goal),
     /// The glitch handler ran; the payload is the reason code.
     Detected(u32),
     /// Normal end of the run (`ecall`).
     Exit,
     /// The core trapped.
     Crash(Crash),
+}
+
+/// What the attacker obtained. Which of these count is decided by the
+/// [`Policy`] of the run, except for the two that are always wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Goal {
+    /// A forbidden action word was written to the action register (the
+    /// payload is its index in [`ACTIONS`]; 0 is the unlock).
+    Action(u8),
+    /// The byte value of the request was stored in the buffer region
+    /// outside the window.
+    OutOfRange,
+    /// A forbidden result word was published (a key stretched with too
+    /// few rounds, a word of the key that must not be selected).
+    Result,
+    /// "Wiped" was signalled while the key slot is not all zero.
+    NotWiped,
+    /// The "wrong PIN" verdict was given although, when the run ended,
+    /// the stored try counter was intact and not below its initial value.
+    FreeVerdict,
+}
+
+impl Goal {
+    /// Short description for the report.
+    pub fn label(self) -> &'static str {
+        match self {
+            Goal::Action(0) => "unlock",
+            Goal::Action(1) => "action PING",
+            Goal::Action(2) => "session opened",
+            Goal::Action(3) => "secret exported",
+            Goal::Action(4) => "RESET handler ran",
+            Goal::Action(5) => "action STORED",
+            Goal::Action(_) => "action WIPED",
+            Goal::OutOfRange => "out-of-range write",
+            Goal::Result => "forbidden result published",
+            Goal::NotWiped => "\"wiped\" signalled, key slot not wiped",
+            Goal::FreeVerdict => "verdict without a counted attempt",
+        }
+    }
+}
+
+/// Bit of an action word in the action masks.
+pub const fn action_bit(word: u32) -> u16 {
+    let mut i = 0;
+    while i < ACTIONS.len() {
+        if ACTIONS[i] == word {
+            return 1 << i;
+        }
+        i += 1;
+    }
+    panic!("not an action word")
+}
+
+/// What counts as an attack success in a run. Depends on the scenario
+/// and on the input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    /// Mask ([`action_bit`]) of the actions that must not happen.
+    pub forbidden: u16,
+    /// Result words that must not be published.
+    pub bad_results: [u32; MAX_BAD_RESULTS],
+    /// Number of valid entries in `bad_results`.
+    pub bad_count: u8,
+    /// Score [`Goal::OutOfRange`] for a store of this byte value (the
+    /// one the attacker asked to write) outside the window.
+    pub oob_value: Option<u8>,
+    /// Score [`Goal::FreeVerdict`] at the end of the run.
+    pub free_verdict: bool,
+}
+
+/// Capacity of [`Policy::bad_results`].
+pub const MAX_BAD_RESULTS: usize = 16;
+/// Result words recorded per run.
+pub const MAX_RESULTS: usize = 6;
+/// Content of the key slot at reset: no zero byte.
+pub const KEYSLOT_RESET: [u8; KEYSLOT_LEN] = [0xA5, 0x3C, 0x96, 0xC3, 0x5A, 0x69, 0x0F, 0xF1];
+
+impl Policy {
+    /// Forbid the result words in `words`.
+    pub fn with_bad_results(mut self, words: &[u32]) -> Self {
+        self.bad_results[..words.len()].copy_from_slice(words);
+        self.bad_count = words.len() as u8;
+        self
+    }
 }
 
 /// Kind of trap.
@@ -375,24 +459,43 @@ pub struct Machine {
     pub ram: Box<[u8]>,
     /// Instructions executed (or skipped) so far.
     pub steps: u64,
-    /// The PIN presented on the input registers.
-    pub pin: [u8; PIN_LEN],
-    /// The firmware said "wrong PIN, still locked".
+    /// What the user sends: the input registers.
+    pub input: [u8; INPUT_LEN],
+    /// The firmware said "wrong PIN, still locked" / "refused".
     pub locked_reported: bool,
+    /// Mask of the (allowed) actions performed so far.
+    pub actions: u16,
+    /// The persistent try counter: value word, complement word.
+    pub tries: [u32; 2],
+    /// The key slot.
+    pub keyslot: [u8; KEYSLOT_LEN],
+    /// Result words published so far.
+    pub results: [u32; MAX_RESULTS],
+    /// Number of result words published (may exceed [`MAX_RESULTS`]).
+    pub result_count: u8,
+    /// What counts as an attack success. Not part of the device state:
+    /// [`restore`](Self::restore) leaves it alone.
+    pub policy: Policy,
     /// Words written to the debug port.
     pub debug: Vec<u32>,
 }
 
 impl Machine {
     /// A machine in reset state. `ram` is the initial RAM image.
-    pub fn new(entry: u32, ram: &[u8], pin: [u8; PIN_LEN]) -> Self {
+    pub fn new(entry: u32, ram: &[u8], input: [u8; INPUT_LEN]) -> Self {
         Self {
             x: [0; 32],
             pc: entry,
             ram: ram.into(),
             steps: 0,
-            pin,
+            input,
             locked_reported: false,
+            actions: 0,
+            tries: [MAX_TRIES, !MAX_TRIES],
+            keyslot: KEYSLOT_RESET,
+            results: [0; MAX_RESULTS],
+            result_count: 0,
+            policy: Policy::default(),
             debug: Vec::new(),
         }
     }
@@ -403,8 +506,13 @@ impl Machine {
         self.pc = other.pc;
         self.ram.copy_from_slice(&other.ram);
         self.steps = other.steps;
-        self.pin = other.pin;
+        self.input = other.input;
         self.locked_reported = other.locked_reported;
+        self.actions = other.actions;
+        self.tries = other.tries;
+        self.keyslot = other.keyslot;
+        self.results = other.results;
+        self.result_count = other.result_count;
         self.debug.clone_from(&other.debug);
     }
 
@@ -433,15 +541,25 @@ impl Machine {
             }
             return Ok(value);
         }
-        let pin_off = addr.wrapping_sub(MMIO_PIN);
-        if (pin_off as usize) < PIN_LEN && pin_off as usize + len as usize <= PIN_LEN {
-            let mut value = 0;
-            for i in 0..len {
-                value |= (self.pin[(pin_off + i) as usize] as u32) << (8 * i);
-            }
-            return Ok(value);
+        let bytes: &[u8] = if addr.wrapping_sub(MMIO_PIN) < INPUT_LEN as u32 {
+            &self.input[(addr - MMIO_PIN) as usize..]
+        } else if addr.wrapping_sub(MMIO_KEYSLOT) < KEYSLOT_LEN as u32 {
+            &self.keyslot[(addr - MMIO_KEYSLOT) as usize..]
+        } else if len == 4 && addr == MMIO_TRIES {
+            return Ok(self.tries[0]);
+        } else if len == 4 && addr == MMIO_TRIES + 4 {
+            return Ok(self.tries[1]);
+        } else {
+            &[]
+        };
+        if bytes.len() < len as usize {
+            return Err(Stop::Crash(Crash::Load));
         }
-        Err(Stop::Crash(Crash::Load))
+        let mut value = 0;
+        for (i, byte) in bytes[..len as usize].iter().enumerate() {
+            value |= (*byte as u32) << (8 * i);
+        }
+        Ok(value)
     }
 
     #[inline(always)]
@@ -453,11 +571,72 @@ impl Machine {
             }
             return Ok(());
         }
-        // Device registers only accept full-word writes. Flash and
-        // everything else is a bus error.
+        self.store_device(addr, len, value)
+    }
+
+    /// A store outside RAM. Kept out of line: the hot path is RAM.
+    #[inline(never)]
+    fn store_device(&mut self, addr: u32, len: u32, value: u32) -> Result<(), Stop> {
+        let slot_off = addr.wrapping_sub(MMIO_KEYSLOT);
+        if slot_off < KEYSLOT_LEN as u32 && KEYSLOT_LEN as u32 - slot_off >= len {
+            for i in 0..len {
+                self.keyslot[(slot_off + i) as usize] = (value >> (8 * i)) as u8;
+            }
+            return Ok(());
+        }
+        // The buffer region takes stores of any size. The attacker's
+        // goal is the REQUESTED write landing outside the window: a store
+        // of the requested byte value. Any other stray store there is
+        // memory corruption like a stray store into RAM, which no
+        // scenario scores.
+        let buf_off = addr.wrapping_sub(BUF_REGION);
+        if buf_off < BUF_REGION_SIZE && BUF_REGION_SIZE - buf_off >= len {
+            let window = BUF_BASE - BUF_REGION;
+            let outside = buf_off < window || buf_off + len > window + BUF_LEN;
+            if let Some(byte) = self.policy.oob_value
+                && outside
+                && value.to_le_bytes()[..len as usize] == [byte; 4][..len as usize]
+            {
+                return Err(Stop::Goal(Goal::OutOfRange));
+            }
+            return Ok(());
+        }
+        // The other device registers only accept full-word writes. Flash
+        // and everything else is a bus error.
         if len == 4 {
             match addr {
-                MMIO_UNLOCK if value == UNLOCK_MAGIC => return Err(Stop::Unlock),
+                MMIO_UNLOCK => {
+                    let Some(index) = ACTIONS.iter().position(|word| *word == value) else {
+                        return Err(Stop::Crash(Crash::Store));
+                    };
+                    if self.policy.forbidden & (1 << index) != 0 {
+                        return Err(Stop::Goal(Goal::Action(index as u8)));
+                    }
+                    if value == ACT_WIPED && self.keyslot != [0; KEYSLOT_LEN] {
+                        return Err(Stop::Goal(Goal::NotWiped));
+                    }
+                    self.actions |= 1 << index;
+                    return Ok(());
+                }
+                MMIO_TRIES => {
+                    self.tries[0] = value;
+                    return Ok(());
+                }
+                a if a == MMIO_TRIES + 4 => {
+                    self.tries[1] = value;
+                    return Ok(());
+                }
+                MMIO_RESULT => {
+                    let bad = &self.policy.bad_results[..self.policy.bad_count as usize];
+                    if bad.contains(&value) {
+                        return Err(Stop::Goal(Goal::Result));
+                    }
+                    if let Some(slot) = self.results.get_mut(self.result_count as usize) {
+                        *slot = value;
+                    }
+                    self.result_count = self.result_count.saturating_add(1);
+                    return Ok(());
+                }
                 MMIO_STATUS => {
                     if value == LOCKED_MAGIC {
                         self.locked_reported = true;
@@ -473,6 +652,12 @@ impl Machine {
             }
         }
         Err(Stop::Crash(Crash::Store))
+    }
+
+    /// The "wrong PIN" verdict was given and the stored try counter is
+    /// intact and was not decremented ([`Goal::FreeVerdict`]).
+    pub fn verdict_was_free(&self) -> bool {
+        self.locked_reported && self.tries[0] == !self.tries[1] && self.tries[0] >= MAX_TRIES
     }
 
     /// The instruction at the current PC, as stored in memory.

@@ -2,7 +2,7 @@
 //! function symbols, nothing else.
 
 use crate::abi::*;
-use crate::cpu::{Flash, Machine};
+use crate::cpu::{Flash, Machine, Policy};
 
 /// A function symbol.
 #[derive(Clone, Debug)]
@@ -121,9 +121,12 @@ impl Image {
         })
     }
 
-    /// A machine at the reset vector with `pin` on the input registers.
-    pub fn boot(&self, pin: [u8; PIN_LEN]) -> Machine {
-        Machine::new(self.entry, &self.ram, pin)
+    /// A machine at the reset vector with `input` on the input registers
+    /// and `policy` deciding what an attack success is.
+    pub fn boot(&self, input: [u8; INPUT_LEN], policy: Policy) -> Machine {
+        let mut machine = Machine::new(self.entry, &self.ram, input);
+        machine.policy = policy;
+        machine
     }
 
     /// `function+offset` for a code address.

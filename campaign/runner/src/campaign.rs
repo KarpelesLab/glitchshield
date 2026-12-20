@@ -2,8 +2,10 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::abi::PIN_LEN;
-use crate::cpu::{Fault, Machine, Site, Stop, insn_len};
+use std::collections::BTreeSet;
+
+use crate::abi::INPUT_LEN;
+use crate::cpu::{Fault, Goal, Machine, Policy, Site, Stop, insn_len};
 use crate::elf::Image;
 
 /// A fault at a given point of the run. `step` counts executed
@@ -40,7 +42,26 @@ impl Job {
     pub fn injections(&self) -> &[Injection] {
         &self.inj[..self.count as usize]
     }
+
+    /// Identity of the trial: WHEN (instructions since reset) and WHAT.
+    /// The same key on two inputs is the same glitch.
+    pub fn key(&self) -> Key {
+        let fault = match self.inj[0].fault {
+            Fault::Skip => 0,
+            Fault::FlipInsn(bit) => 1 << 16 | bit as u32,
+            Fault::FlipReg { reg, bit } => 2 << 16 | (reg as u32) << 8 | bit as u32,
+        };
+        let second = if self.count == 2 {
+            self.inj[1].step
+        } else {
+            u64::MAX
+        };
+        (self.inj[0].step, fault, second)
+    }
 }
+
+/// See [`Job::key`].
+pub type Key = (u64, u32, u64);
 
 /// Fault models.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,8 +223,8 @@ impl Rng {
 /// How a trial ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Unlocked with a wrong PIN.
-    Success,
+    /// The attacker's goal was reached.
+    Success(Goal),
     /// The glitch handler ran (reason code).
     Detected(u32),
     /// The run ended normally, still locked.
@@ -225,7 +246,7 @@ pub fn run(
     let mut next = 0;
     loop {
         if machine.steps >= step_limit {
-            return Outcome::Timeout;
+            return end_of_run(machine, Outcome::Timeout);
         }
         let mut fault = None;
         let mut site = Site::default();
@@ -237,14 +258,25 @@ pub fn run(
             sites[next] = site;
             next += 1;
         }
-        match result {
-            Ok(()) => {}
-            Err(Stop::Unlock) => return Outcome::Success,
-            Err(Stop::Detected(reason)) => return Outcome::Detected(reason),
-            Err(Stop::Exit) => return Outcome::NoEffect,
-            Err(Stop::Crash(_)) => return Outcome::Crash,
-        }
+        let outcome = match result {
+            Ok(()) => continue,
+            Err(Stop::Goal(goal)) => return Outcome::Success(goal),
+            Err(Stop::Detected(reason)) => Outcome::Detected(reason),
+            Err(Stop::Exit) => Outcome::NoEffect,
+            Err(Stop::Crash(_)) => Outcome::Crash,
+        };
+        return end_of_run(machine, outcome);
     }
+}
+
+/// Goals that are scored on the state the device is left in, however
+/// the run ended (a detection or a crash AFTER the verdict does not put
+/// the try back).
+fn end_of_run(machine: &Machine, outcome: Outcome) -> Outcome {
+    if machine.policy.free_verdict && machine.verdict_was_free() {
+        return Outcome::Success(Goal::FreeVerdict);
+    }
+    outcome
 }
 
 /// A successful attack: the faults and where they landed.
@@ -252,6 +284,9 @@ pub fn run(
 pub struct Hit {
     pub job: Job,
     pub sites: [Site; 2],
+    pub goal: Goal,
+    /// Index of the input (case of the scenario) it succeeded on.
+    pub case: u8,
 }
 
 /// Tally of one model against one firmware.
@@ -269,6 +304,8 @@ pub struct Tally {
     pub reasons: [u64; 10],
     /// Successful attacks (capped at [`MAX_HITS`]).
     pub hits: Vec<Hit>,
+    /// Identity of every successful trial (not capped).
+    pub keys: Vec<Key>,
 }
 
 /// Successful attacks kept in detail per tally.
@@ -278,12 +315,15 @@ impl Tally {
     fn record(&mut self, outcome: Outcome, job: &Job, sites: &[Site; 2]) {
         self.trials += 1;
         match outcome {
-            Outcome::Success => {
+            Outcome::Success(goal) => {
                 self.success += 1;
+                self.keys.push(job.key());
                 if self.hits.len() < MAX_HITS {
                     self.hits.push(Hit {
                         job: *job,
                         sites: *sites,
+                        goal,
+                        case: 0,
                     });
                 }
             }
@@ -313,12 +353,54 @@ impl Tally {
         }
         let room = MAX_HITS - self.hits.len();
         self.hits.extend(other.hits.into_iter().take(room));
+        self.keys.extend(other.keys);
+    }
+}
+
+/// One fault model against one firmware, over several inputs. A fault
+/// (same time, same effect: [`Job::key`]) that succeeds on ANY input is
+/// one successful fault.
+#[derive(Clone, Debug, Default)]
+pub struct Combined {
+    /// Trials, detections and so on, summed over the inputs; `success`
+    /// is the number of successful TRIALS and `hits` are tagged with
+    /// their input.
+    pub total: Tally,
+    /// Distinct successful faults.
+    pub distinct: BTreeSet<Key>,
+    /// Successful trials per input.
+    pub per_case: Vec<u64>,
+    /// Fault positions of the largest single-input campaign.
+    pub positions: u64,
+}
+
+impl Combined {
+    pub fn add(&mut self, mut tally: Tally) {
+        let case = self.per_case.len() as u8;
+        for hit in &mut tally.hits {
+            hit.case = case;
+        }
+        self.per_case.push(tally.success);
+        self.positions = self.positions.max(tally.trials);
+        self.distinct.extend(tally.keys.drain(..));
+        self.total.sampled |= tally.sampled;
+        self.total.merge(tally);
+    }
+
+    /// Number of distinct successful faults.
+    pub fn successes(&self) -> u64 {
+        self.distinct.len() as u64
     }
 }
 
 /// Fault-free run: the outcome and the executed instructions.
-pub fn reference(image: &Image, pin: [u8; PIN_LEN], step_limit: u64) -> (Stop, Machine, Vec<Site>) {
-    let mut machine = image.boot(pin);
+pub fn reference(
+    image: &Image,
+    input: [u8; INPUT_LEN],
+    policy: Policy,
+    step_limit: u64,
+) -> (Stop, Machine, Vec<Site>) {
+    let mut machine = image.boot(input, policy);
     let mut trace = Vec::new();
     let mut unused = Site::default();
     loop {
@@ -335,11 +417,12 @@ pub fn reference(image: &Image, pin: [u8; PIN_LEN], step_limit: u64) -> (Stop, M
     }
 }
 
-/// Run one model against one firmware. `budget` caps the number of
+/// Run one model against one firmware, from the reset state `boot`
+/// (which carries the input and the policy). `budget` caps the number of
 /// trials: models larger than that are sampled at random.
 pub fn campaign(
     image: &Image,
-    pin: [u8; PIN_LEN],
+    boot: &Machine,
     trace: &[Site],
     model: Model,
     budget: u64,
@@ -375,8 +458,8 @@ pub fn campaign(
                     // `prefix` only moves forward: it is the fault-free
                     // machine at the step of the first fault. Each trial
                     // starts from a copy of it.
-                    let mut prefix = image.boot(pin);
-                    let mut scratch = image.boot(pin);
+                    let mut prefix = boot.clone();
+                    let mut scratch = boot.clone();
                     let mut jobs = Vec::new();
                     let mut unused = Site::default();
                     loop {

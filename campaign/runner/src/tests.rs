@@ -18,7 +18,11 @@ fn exec_bytes(code: &[u8], regs: &[(usize, u32)]) -> Result<Machine, Stop> {
     let mut bytes = vec![0u8; FLASH_SIZE as usize];
     bytes[..code.len()].copy_from_slice(code);
     let flash = Flash { bytes };
-    let mut machine = Machine::new(FLASH_BASE, &vec![0u8; RAM_SIZE as usize], [1, 2, 3, 9]);
+    let mut machine = Machine::new(
+        FLASH_BASE,
+        &vec![0u8; RAM_SIZE as usize],
+        [1, 2, 3, 9, 0, 0, 0, 0],
+    );
     for (reg, value) in regs {
         machine.x[*reg] = *value;
     }
@@ -280,14 +284,9 @@ fn traps_and_device() {
         Some(Stop::Crash(Crash::Illegal))
     );
 
-    // device registers: sw a1, 0(a0)
+    // an unknown address, and the status register with a sub-word store
     let sw = 0x00B5_2023u32.to_le_bytes();
     let run = |addr, value| exec_bytes(&sw, &[(10, addr), (11, value)]).err();
-    assert_eq!(run(MMIO_UNLOCK, UNLOCK_MAGIC), Some(Stop::Unlock));
-    assert_eq!(
-        run(MMIO_UNLOCK, LOCKED_MAGIC),
-        Some(Stop::Crash(Crash::Store))
-    );
     assert_eq!(
         run(MMIO_UNLOCK ^ 4, UNLOCK_MAGIC),
         Some(Stop::Crash(Crash::Store))
@@ -296,9 +295,230 @@ fn traps_and_device() {
         run(MMIO_DETECT, 0x4753_0003),
         Some(Stop::Detected(0x4753_0003))
     );
-    // the PIN registers read back the typed PIN
+    // the input registers read back what the user sends
     let m = exec(&[i(3, 10, 4, 12, 0x03), ECALL], &[(10, MMIO_PIN)]);
     assert_eq!(m.x[12], 9);
+}
+
+/// A machine and four one-instruction programs to poke its devices.
+struct Device {
+    flash: Flash,
+    machine: Machine,
+}
+
+impl Device {
+    fn new(policy: Policy) -> Self {
+        let mut bytes = vec![0u8; FLASH_SIZE as usize];
+        // sw a1, 0(a0) ; sb a1, 0(a0) ; lw a2, 0(a0) ; lbu a2, 0(a0)
+        let program = [0x00B5_2023u32, 0x00B5_0023, 0x0005_2603, 0x0005_4603];
+        for (index, word) in program.iter().enumerate() {
+            bytes[4 * index..4 * index + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let ram = vec![0u8; RAM_SIZE as usize];
+        let mut machine = Machine::new(FLASH_BASE, &ram, [1, 2, 3, 9, 5, 6, 7, 8]);
+        machine.policy = policy;
+        Self {
+            flash: Flash { bytes },
+            machine,
+        }
+    }
+
+    fn run(&mut self, index: u32, addr: u32, value: u32) -> Result<u32, Stop> {
+        self.machine.pc = FLASH_BASE + 4 * index;
+        self.machine.x[10] = addr;
+        self.machine.x[11] = value;
+        self.machine.x[12] = 0;
+        self.machine.step(&self.flash, None, &mut Site::default())?;
+        Ok(self.machine.x[12])
+    }
+
+    fn sw(&mut self, addr: u32, value: u32) -> Result<u32, Stop> {
+        self.run(0, addr, value)
+    }
+
+    fn sb(&mut self, addr: u32, value: u32) -> Result<u32, Stop> {
+        self.run(1, addr, value)
+    }
+
+    fn lw(&mut self, addr: u32) -> Result<u32, Stop> {
+        self.run(2, addr, 0)
+    }
+
+    fn lbu(&mut self, addr: u32) -> Result<u32, Stop> {
+        self.run(3, addr, 0)
+    }
+}
+
+#[test]
+fn action_register() {
+    let bus_error = Err(Stop::Crash(Crash::Store));
+
+    // nothing forbidden: the actions are recorded
+    let mut d = Device::new(Policy::default());
+    assert_eq!(d.sw(MMIO_UNLOCK, UNLOCK_MAGIC), Ok(0));
+    assert_eq!(d.sw(MMIO_UNLOCK, ACT_RESET), Ok(0));
+    assert_eq!(
+        d.machine.actions,
+        action_bit(UNLOCK_MAGIC) | action_bit(ACT_RESET)
+    );
+    // not an action word, or not a full word
+    assert_eq!(d.sw(MMIO_UNLOCK, LOCKED_MAGIC), bus_error);
+    assert_eq!(d.sw(MMIO_UNLOCK, UNLOCK_MAGIC ^ 1), bus_error);
+    assert_eq!(d.sb(MMIO_UNLOCK, UNLOCK_MAGIC), bus_error);
+
+    // a forbidden action stops the run, the others do not
+    let policy = Policy {
+        forbidden: action_bit(UNLOCK_MAGIC) | action_bit(ACT_EXPORT),
+        ..Policy::default()
+    };
+    let mut d = Device::new(policy);
+    assert_eq!(d.sw(MMIO_UNLOCK, ACT_PING), Ok(0));
+    assert_eq!(
+        d.sw(MMIO_UNLOCK, ACT_EXPORT),
+        Err(Stop::Goal(Goal::Action(3)))
+    );
+    assert_eq!(
+        d.sw(MMIO_UNLOCK, UNLOCK_MAGIC),
+        Err(Stop::Goal(Goal::Action(0)))
+    );
+
+    // the action words are far apart, and far from the "locked" report
+    let mut words = ACTIONS.to_vec();
+    words.push(LOCKED_MAGIC);
+    for (index, a) in words.iter().enumerate() {
+        for b in &words[index + 1..] {
+            assert!((a ^ b).count_ones() >= 12, "{a:#x} {b:#x}");
+        }
+    }
+
+    // "locked" report
+    assert_eq!(d.sw(MMIO_STATUS, LOCKED_MAGIC ^ 1), Ok(0));
+    assert!(!d.machine.locked_reported);
+    assert_eq!(d.sw(MMIO_STATUS, LOCKED_MAGIC), Ok(0));
+    assert!(d.machine.locked_reported);
+}
+
+#[test]
+fn try_counter_registers() {
+    let policy = Policy {
+        free_verdict: true,
+        ..Policy::default()
+    };
+    let mut d = Device::new(policy);
+    assert_eq!(d.lw(MMIO_TRIES), Ok(MAX_TRIES));
+    assert_eq!(d.lw(MMIO_TRIES + 4), Ok(!MAX_TRIES));
+    assert_eq!(d.lbu(MMIO_TRIES), Err(Stop::Crash(Crash::Load)));
+
+    // a verdict before the counter went down is free
+    assert!(!d.machine.verdict_was_free());
+    d.sw(MMIO_STATUS, LOCKED_MAGIC).unwrap();
+    assert!(d.machine.verdict_was_free());
+    // half-written counter: not a valid pair, the device is bricked
+    d.sw(MMIO_TRIES, MAX_TRIES - 1).unwrap();
+    assert!(!d.machine.verdict_was_free());
+    d.sw(MMIO_TRIES + 4, !(MAX_TRIES - 1)).unwrap();
+    assert!(!d.machine.verdict_was_free());
+    assert_eq!(d.lw(MMIO_TRIES), Ok(MAX_TRIES - 1));
+    // a counter that went UP is free as well
+    d.sw(MMIO_TRIES, 7).unwrap();
+    d.sw(MMIO_TRIES + 4, !7).unwrap();
+    assert!(d.machine.verdict_was_free());
+}
+
+#[test]
+fn result_and_key_slot() {
+    let policy = Policy::default().with_bad_results(&[0x1111, 0x2222]);
+    let mut d = Device::new(policy);
+    assert_eq!(d.sw(MMIO_RESULT, 0x3333), Ok(0));
+    assert_eq!(d.sw(MMIO_RESULT, 0), Ok(0));
+    assert_eq!((d.machine.result_count, d.machine.results[0]), (2, 0x3333));
+    assert_eq!(d.sw(MMIO_RESULT, 0x2222), Err(Stop::Goal(Goal::Result)));
+    // more results than the log holds are counted, not stored
+    for _ in 0..10 {
+        d.sw(MMIO_RESULT, 5).unwrap();
+    }
+    assert_eq!(d.machine.result_count, 12);
+
+    // the key slot: bytes, no zero at reset; "wiped" needs all of them
+    for index in 0..KEYSLOT_LEN as u32 {
+        assert_ne!(d.lbu(MMIO_KEYSLOT + index), Ok(0));
+    }
+    assert_eq!(
+        d.lbu(MMIO_KEYSLOT + KEYSLOT_LEN as u32),
+        Err(Stop::Crash(Crash::Load))
+    );
+    assert_eq!(d.sw(MMIO_KEYSLOT + 6, 0), Err(Stop::Crash(Crash::Store)));
+    d.sw(MMIO_KEYSLOT, 0).unwrap();
+    for index in 4..KEYSLOT_LEN as u32 - 1 {
+        d.sb(MMIO_KEYSLOT + index, 0).unwrap();
+    }
+    assert_eq!(
+        d.sw(MMIO_UNLOCK, ACT_WIPED),
+        Err(Stop::Goal(Goal::NotWiped))
+    );
+    d.sb(MMIO_KEYSLOT + 7, 0x100).unwrap();
+    assert_eq!(d.sw(MMIO_UNLOCK, ACT_WIPED), Ok(0));
+    assert_eq!(d.machine.actions, action_bit(ACT_WIPED));
+
+    // all eight input bytes are readable, the ninth is not
+    assert_eq!(d.lbu(MMIO_PIN + 7), Ok(8));
+    assert_eq!(d.lw(MMIO_PIN + 4), Ok(0x0807_0605));
+    assert_eq!(d.lw(MMIO_PIN + 5), Err(Stop::Crash(Crash::Load)));
+}
+
+#[test]
+fn buffer_region() {
+    let policy = Policy {
+        oob_value: Some(0x5A),
+        ..Policy::default()
+    };
+    let mut d = Device::new(policy);
+    let goal = Err(Stop::Goal(Goal::OutOfRange));
+    // inside the window: fine, whatever the value
+    assert_eq!(d.sb(BUF_BASE, 0x5A), Ok(0));
+    assert_eq!(d.sb(BUF_BASE + BUF_LEN - 1, 0x5A), Ok(0));
+    assert_eq!(d.sw(BUF_BASE + BUF_LEN - 4, 0x5A5A_5A5A), Ok(0));
+    // the requested value outside of it: one byte is enough
+    assert_eq!(d.sb(BUF_BASE + BUF_LEN, 0x5A), goal);
+    assert_eq!(d.sb(BUF_BASE - 1, 0x5A), goal);
+    assert_eq!(d.sb(BUF_REGION, 0x5A), goal);
+    assert_eq!(d.sb(BUF_REGION + BUF_REGION_SIZE - 1, 0x5A), goal);
+    assert_eq!(d.sw(BUF_BASE + BUF_LEN - 3, 0x5A5A_5A5A), goal);
+    // another value there is a stray store, not the requested write
+    assert_eq!(d.sb(BUF_BASE + BUF_LEN, 0x5B), Ok(0));
+    assert_eq!(d.sw(BUF_BASE + BUF_LEN, 0x5A), Ok(0));
+    // past the region: bus error; reading the region: bus error
+    assert_eq!(
+        d.sb(BUF_REGION + BUF_REGION_SIZE, 0x5A),
+        Err(Stop::Crash(Crash::Store))
+    );
+    assert_eq!(d.sb(BUF_REGION - 1, 0x5A), Err(Stop::Crash(Crash::Store)));
+    assert_eq!(d.lbu(BUF_BASE), Err(Stop::Crash(Crash::Load)));
+
+    // no requested value: nothing is scored
+    let mut d = Device::new(Policy::default());
+    assert_eq!(d.sb(BUF_BASE + BUF_LEN, 0x5A), Ok(0));
+}
+
+/// The same glitch on two inputs is one successful fault.
+#[test]
+fn distinct_faults_over_inputs() {
+    use crate::campaign::{Combined, Tally};
+
+    let tally = |keys: &[u64]| Tally {
+        trials: 10,
+        success: keys.len() as u64,
+        keys: keys.iter().map(|step| (*step, 0, u64::MAX)).collect(),
+        ..Tally::default()
+    };
+    let mut combined = Combined::default();
+    combined.add(tally(&[3, 7]));
+    combined.add(tally(&[7, 9]));
+    combined.add(tally(&[]));
+    assert_eq!(combined.successes(), 3);
+    assert_eq!(combined.per_case, [2, 2, 0]);
+    assert_eq!((combined.total.trials, combined.total.success), (30, 4));
+    assert_eq!(combined.positions, 10);
 }
 
 #[test]
@@ -311,7 +531,7 @@ fn fault_hooks() {
         bytes[6..10].copy_from_slice(&ECALL.to_le_bytes());
         Flash { bytes }
     };
-    let boot = || Machine::new(FLASH_BASE, &vec![0u8; RAM_SIZE as usize], [0; 4]);
+    let boot = || Machine::new(FLASH_BASE, &vec![0u8; RAM_SIZE as usize], [0; 8]);
     let mut site = Site::default();
 
     // skip: the PC moves by the length of the skipped instruction

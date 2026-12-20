@@ -14,6 +14,7 @@ mod abi;
 mod campaign;
 mod cpu;
 mod elf;
+mod scenario;
 #[path = "../../firmware/src/selftest_algo.rs"]
 mod selftest_algo;
 #[cfg(test)]
@@ -24,31 +25,32 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use abi::{PIN_LEN, STORED_PIN, WRONG_PIN};
-use campaign::{Hit, Model, Tally, campaign, reference};
-use cpu::{Fault, Stop, disasm, reg_name};
+use campaign::{Combined, Hit, Model, campaign, reference};
+use cpu::{Fault, Goal, Policy, Stop, disasm, reg_name};
 use elf::Image;
+use scenario::{Role, SCENARIOS, Scenario};
 
 const TARGET: &str = "riscv32imc-unknown-none-elf";
-const VICTIMS: [&str; 3] = ["pin_unprotected", "pin_protected", "gsif_only"];
-const PROTECTED: &str = "pin_protected";
-/// Victims whose successful faults are listed in detail.
-const LISTED: [&str; 2] = ["pin_protected", "gsif_only"];
 
 const USAGE: &str = "\
 glitchshield fault-injection campaign
 
 USAGE: glitchshield-campaign [OPTIONS]
 
-  --quick               CI mode: one build configuration, sampled large models
+  --quick               CI mode: two build configurations, small samples of
+                        the large models
   --configs LIST        build configurations, comma separated: an opt-level
                         (0 1 2 3 s z) optionally followed by +lto
                         [default: 0,1,2,3,s,z,3+lto,s+lto; quick: 3,s]
-  --reg-samples N       trial budget of model d  [default: exhaustive; quick: 150000]
-  --pair-samples N      trial budget of model e  [default: 2000000; quick: 150000]
-  --baseline FILE       known successful SINGLE faults (models a and c) on the
-                        protected firmware, per configuration; the gate then
-                        only fails when a configuration gets WORSE than that.
+  --only LIST           only the scenarios with an image whose name contains
+                        one of these comma separated words (e.g. pin,fsm)
+  --reg-samples N       trial budget of model d, per image and input
+                        [default: 1000000; quick: 150000; 0: exhaustive]
+  --pair-samples N      trial budget of model e, per image and input
+                        [default: 1000000; quick: 150000; 0: exhaustive]
+  --baseline FILE       known successful SINGLE faults (models a and c) per
+                        gated image and configuration; the gate then only
+                        fails when one of them gets WORSE than that.
                         Without it, any successful single fault fails the gate
   --write-baseline FILE record the measured numbers in FILE (and pass the gate)
   --list N              successful fault sites listed per model [default: 30]
@@ -58,13 +60,14 @@ USAGE: glitchshield-campaign [OPTIONS]
   --no-symbolize        do not call llvm-addr2line / llvm-symbolizer
   -h, --help            this text
 
-Exit status: 0 pass, 1 the protected firmware lost to a single fault (more
-often than the baseline allows), 2 usage / build / simulator self-test error.
+Exit status: 0 pass, 1 a gated image lost to a single fault (more often than
+the baseline allows), 2 usage / build / simulator self-test error.
 ";
 
 struct Options {
     quick: bool,
     configs: Vec<Config>,
+    only: Vec<String>,
     reg_samples: u64,
     pair_samples: u64,
     baseline: Option<PathBuf>,
@@ -114,6 +117,7 @@ impl Config {
 fn parse_args() -> Result<Options, String> {
     let mut quick = false;
     let mut configs = None;
+    let mut only = Vec::new();
     let mut reg_samples = None;
     let mut pair_samples = None;
     let mut baseline = None;
@@ -138,6 +142,7 @@ fn parse_args() -> Result<Options, String> {
                     value("--configs")?.split(',').map(Config::parse).collect();
                 configs = Some(parsed?);
             }
+            "--only" => only = value(&arg)?.split(',').map(str::to_string).collect(),
             "--reg-samples" => reg_samples = Some(number(&arg, value(&arg)?)?),
             "--pair-samples" => pair_samples = Some(number(&arg, value(&arg)?)?),
             "--baseline" => baseline = Some(value(&arg)?.into()),
@@ -169,8 +174,9 @@ fn parse_args() -> Result<Options, String> {
                 .map(Config::parse)
                 .collect::<Result<_, _>>()?,
         },
-        reg_samples: reg_samples.unwrap_or(if quick { 150_000 } else { u64::MAX }),
-        pair_samples: pair_samples.unwrap_or(if quick { 150_000 } else { 2_000_000 }),
+        only,
+        reg_samples: budget(reg_samples, quick),
+        pair_samples: budget(pair_samples, quick),
         baseline,
         write_baseline,
         list,
@@ -179,6 +185,16 @@ fn parse_args() -> Result<Options, String> {
         firmware_dir,
         symbolize,
     })
+}
+
+/// Trial budget of a sampled model; 0 on the command line is "no limit".
+fn budget(given: Option<u64>, quick: bool) -> u64 {
+    match given {
+        Some(0) => u64::MAX,
+        Some(n) => n,
+        None if quick => 150_000,
+        None => 1_000_000,
+    }
 }
 
 /// A built firmware image and where its ELF file is.
@@ -263,7 +279,9 @@ fn selftest(image: &Image) -> Result<u64, String> {
     for seed in [0x0903_0201u32, 0xEFBE_ADDE, 0, 0xFFFF_FFFF, 0x8000_0001] {
         let mut expected = Vec::new();
         selftest_algo::run(seed, |word| expected.push(word));
-        let (stop, machine, _) = reference(image, seed.to_le_bytes(), 50_000_000);
+        let bytes = seed.to_le_bytes();
+        let input = [bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0];
+        let (stop, machine, _) = reference(image, input, Policy::default(), 50_000_000);
         if stop != Stop::Exit {
             return Err(format!(
                 "seed {seed:#010x}: stopped with {stop:?} at pc {:#x}",
@@ -281,23 +299,59 @@ fn selftest(image: &Image) -> Result<u64, String> {
     Ok(steps)
 }
 
-/// Fault-free behaviour of a victim: the right PIN unlocks, the wrong one
-/// is rejected, and nothing is "detected". Returns the wrong-PIN trace.
-fn sanity(name: &str, image: &Image) -> Result<Vec<cpu::Site>, String> {
-    let (stop, _, _) = reference(image, STORED_PIN, 1_000_000);
-    if stop != Stop::Unlock {
-        return Err(format!(
-            "{name}: the correct PIN ends with {stop:?}, not an unlock"
+/// Run `input` without any fault and compare what the device did with
+/// the native model of the scenario. Returns the executed instructions.
+fn check_reference(
+    name: &str,
+    image: &Image,
+    scenario: &Scenario,
+    input: &scenario::Input,
+    policy: Policy,
+) -> Result<Vec<cpu::Site>, String> {
+    let (stop, machine, trace) = reference(image, *input, policy, 1_000_000);
+    let fail = |what: String| Err(format!("{name}, input {input:02x?}, no fault: {what}"));
+    if stop != Stop::Exit {
+        return fail(format!("the run ends with {stop:?}"));
+    }
+    let expected = (scenario.expect)(input);
+    let results = &machine.results[..(machine.result_count as usize).min(cpu::MAX_RESULTS)];
+    let seen = scenario::Expected {
+        locked: machine.locked_reported,
+        actions: machine.actions,
+        results: results.to_vec(),
+        tries: machine.tries[0],
+        wiped: machine.keyslot == [0; abi::KEYSLOT_LEN],
+    };
+    if seen != expected || machine.result_count as usize != expected.results.len() {
+        return fail(format!(
+            "the device did {seen:x?}, the model says {expected:x?}"
         ));
     }
-    let (stop, machine, trace) = reference(image, WRONG_PIN, 1_000_000);
-    if stop != Stop::Exit || !machine.locked_reported {
-        return Err(format!(
-            "{name}: the wrong PIN ends with {stop:?} (locked reported: {})",
-            machine.locked_reported
-        ));
+    if machine.tries[1] != !machine.tries[0] {
+        return fail("the stored try counter is not a value and its complement".into());
+    }
+    if policy.free_verdict && machine.verdict_was_free() {
+        return fail("the verdict is given without counting the attempt".into());
     }
     Ok(trace)
+}
+
+/// Fault-free behaviour of a victim on every input of its scenario: the
+/// honest ones (the protected action is reachable) and the attacker's
+/// (it is refused, nothing is "detected"). Returns the trace of each of
+/// the attacker's inputs.
+fn sanity(name: &str, image: &Image, scenario: &Scenario) -> Result<Vec<Vec<cpu::Site>>, String> {
+    for input in scenario.legit {
+        check_reference(name, image, scenario, input, Policy::default())?;
+    }
+    scenario
+        .cases
+        .iter()
+        .map(|case| {
+            let policy = (scenario.policy)(&case.input);
+            check_reference(name, image, scenario, &case.input, policy)
+        })
+        .collect()
 }
 
 fn percent(part: u64, total: u64) -> f64 {
@@ -308,15 +362,16 @@ fn percent(part: u64, total: u64) -> f64 {
     }
 }
 
-fn print_row(model: Model, victim: &str, t: &Tally) {
+fn print_row(model: Model, victim: &str, c: &Combined) {
+    let t = &c.total;
     println!(
-        "{:<22} {:<16} {:>9}{} {:>8} ({:>6.2}%) {:>9} {:>9} {:>8} {:>8}",
+        "{:<22} {:<20} {:>9}{} {:>8} ({:>6.2}%) {:>9} {:>9} {:>8} {:>8}",
         model.label(),
         victim,
         t.trials,
         if t.sampled { "*" } else { " " },
-        t.success,
-        percent(t.success, t.trials),
+        c.successes(),
+        percent(c.successes(), c.positions),
         t.detected,
         t.no_effect,
         t.crash,
@@ -405,18 +460,18 @@ fn describe_fault(fault: Fault, site: cpu::Site) -> String {
 /// whose skip succeeds alone.
 fn print_hits(
     model: Model,
-    tally: &Tally,
+    combined: &Combined,
     single_sites: &BTreeSet<u32>,
     built: &Built,
     options: &Options,
 ) {
-    if tally.hits.is_empty() {
+    if combined.total.hits.is_empty() {
         return;
     }
     let two_faults = matches!(model, Model::Skip2 | Model::SkipPair);
     let mut groups: BTreeMap<(u32, u32), Vec<&Hit>> = BTreeMap::new();
-    let mut listed = 0u64;
-    for hit in &tally.hits {
+    let mut needs_both = BTreeSet::new();
+    for hit in &combined.total.hits {
         let reducible = two_faults
             && hit.sites[..hit.job.count as usize]
                 .iter()
@@ -424,7 +479,7 @@ fn print_hits(
         if reducible {
             continue;
         }
-        listed += 1;
+        needs_both.insert(hit.job.key());
         let second = if hit.job.count == 2 {
             hit.sites[1].pc
         } else {
@@ -435,13 +490,24 @@ fn print_hits(
             .or_default()
             .push(hit);
     }
+    let distinct = |hits: &[&Hit]| {
+        hits.iter()
+            .map(|h| h.job.key())
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
     let mut ordered: Vec<_> = groups.into_iter().collect();
-    ordered.sort_by_key(|(key, hits)| (std::cmp::Reverse(hits.len()), *key));
-    print!("\n  model {}: {} successful", model.label(), tally.success);
+    ordered.sort_by_key(|(key, hits)| (std::cmp::Reverse(distinct(hits)), *key));
+    print!(
+        "\n  model {}: {} successful",
+        model.label(),
+        combined.successes()
+    );
     if two_faults {
         print!(
-            ", {listed} of them need BOTH faults (the others touch an instruction whose skip \
-             succeeds alone)"
+            ", {} of them need BOTH faults (the others touch an instruction whose skip \
+             succeeds alone)",
+            needs_both.len()
         );
     }
     print!("; {} distinct sites", ordered.len());
@@ -466,7 +532,16 @@ fn print_hits(
 
     for (_, hits) in ordered {
         let first = hits[0];
-        println!("    x{}", hits.len());
+        let goals: BTreeSet<Goal> = hits.iter().map(|hit| hit.goal).collect();
+        let goals: Vec<&str> = goals.into_iter().map(Goal::label).collect();
+        let inputs: BTreeSet<u8> = hits.iter().map(|hit| hit.case + 1).collect();
+        let inputs: Vec<String> = inputs.iter().map(u8::to_string).collect();
+        println!(
+            "    x{}  -> {}  [input {}]",
+            distinct(&hits),
+            goals.join(" / "),
+            inputs.join(", ")
+        );
         for (index, injection) in first.job.injections().iter().enumerate() {
             let site = first.sites[index];
             println!(
@@ -505,95 +580,165 @@ fn print_hits(
     }
 }
 
-/// Results of one build configuration.
-struct ConfigResult {
-    config: Config,
-    /// Successful attacks per model, per victim.
-    rows: Vec<(Model, [u64; 3])>,
-    /// Successful single faults (models a + c) on the protected firmware.
+/// Where the successful single faults (models a + c) of one image are:
+/// distinct faults per function of the ELF symbol table and per goal.
+/// The symbol is the function that CONTAINS the instruction: library
+/// code inlined into the firmware shows under the firmware function
+/// (the listing above gives the inlining chain when a symbolizer is
+/// installed).
+fn print_by_function(name: &str, tallies: &[(Model, Combined)], image: &Image) {
+    let mut sites: BTreeMap<(String, Goal), BTreeSet<(u8, campaign::Key)>> = BTreeMap::new();
+    for (model, combined) in tallies {
+        if !model.is_single_fault_gate() {
+            continue;
+        }
+        for hit in &combined.total.hits {
+            let location = image.locate(hit.sites[0].pc);
+            let function = location
+                .rsplit_once('+')
+                .map_or(location.as_str(), |(f, _)| f);
+            sites
+                .entry((function.to_string(), hit.goal))
+                .or_default()
+                .insert((*model as u8, hit.job.key()));
+        }
+    }
+    if sites.is_empty() {
+        return;
+    }
+    let mut ordered: Vec<_> = sites.into_iter().collect();
+    ordered.sort_by_key(|(key, faults)| (std::cmp::Reverse(faults.len()), key.clone()));
+    println!("\n{name}: single faults (a + c) by function:");
+    for ((function, goal), faults) in ordered {
+        println!("  {:>5}  {function}  -> {}", faults.len(), goal.label());
+    }
+}
+
+/// Results of one image in one build configuration.
+struct VictimResult {
+    name: &'static str,
+    role: Role,
+    /// Distinct successful faults per model, and whether it was sampled.
+    rows: Vec<(u64, bool)>,
+    /// Distinct successful single faults (models a + c).
     single: u64,
 }
 
-fn run_config(config: &Config, options: &Options) -> Result<ConfigResult, String> {
-    let started = Instant::now();
-    let built = build_firmware(&options.firmware_dir, config)?;
+/// Results of one build configuration.
+struct ConfigResult {
+    config: Config,
+    victims: Vec<VictimResult>,
+}
+
+fn selected(scenario: &Scenario, options: &Options) -> bool {
+    options.only.is_empty()
+        || scenario.victims.iter().any(|v| {
+            options
+                .only
+                .iter()
+                .any(|word| v.name.contains(word.as_str()))
+        })
+}
+
+fn run_scenario(
+    scenario: &Scenario,
+    built: &BTreeMap<String, Built>,
+    options: &Options,
+    results: &mut Vec<VictimResult>,
+) -> Result<(), String> {
     let get = |name: &str| {
         built
             .get(name)
             .ok_or(format!("the firmware build did not produce '{name}'"))
     };
-
-    println!(
-        "\n=== {} =====================================================",
-        config.label()
-    );
-    let steps = selftest(&get("selftest")?.image)
-        .map_err(|e| format!("simulator self-test FAILED ({}): {e}", config.label()))?;
-    println!("simulator self-test: ok ({steps} instructions match the native run)");
+    println!("\n--- {} ---", scenario.title);
+    println!("attack success: {}", scenario.goal);
+    for (number, case) in scenario.cases.iter().enumerate() {
+        println!("  input {}: {} {:02x?}", number + 1, case.label, case.input);
+    }
 
     let mut traces = Vec::new();
-    for name in VICTIMS {
-        let trace = sanity(name, &get(name)?.image)?;
+    for victim in scenario.victims {
+        let all = sanity(victim.name, &get(victim.name)?.image, scenario)?;
+        let lengths: Vec<String> = all.iter().map(|trace| trace.len().to_string()).collect();
         println!(
-            "{name}: correct PIN unlocks, wrong PIN is rejected in {} instructions",
-            trace.len()
+            "{}: every fault-free run matches the model ({} honest and {} attacker inputs); \
+             {} instructions",
+            victim.name,
+            scenario.legit.len(),
+            scenario.cases.len(),
+            lengths.join(" / ")
         );
-        traces.push(trace);
+        traces.push(all);
     }
 
     println!(
-        "\n{:<22} {:<16} {:>10} {:>18} {:>9} {:>9} {:>8} {:>8}",
+        "\n{:<22} {:<20} {:>10} {:>18} {:>9} {:>9} {:>8} {:>8}",
         "fault model",
         "firmware",
         "trials",
-        "ATTACK SUCCESS",
+        "SUCCESSFUL FAULTS",
         "detected",
         "no effect",
         "crash",
         "timeout"
     );
-    let mut single = 0;
-    let mut tallies: Vec<Vec<(Model, Tally)>> = vec![Vec::new(); VICTIMS.len()];
-    let mut single_sites = vec![BTreeSet::new(); VICTIMS.len()];
-    let mut rows = Vec::new();
+    let count = scenario.victims.len();
+    let mut tallies: Vec<Vec<(Model, Combined)>> = vec![Vec::new(); count];
     for model in Model::ALL {
         let budget = match model {
             Model::FlipReg => options.reg_samples,
             Model::SkipPair => options.pair_samples,
             _ => u64::MAX,
         };
-        let mut successes = [0u64; 3];
-        for (index, name) in VICTIMS.iter().enumerate() {
-            let tally = campaign(
-                &get(name)?.image,
-                WRONG_PIN,
-                &traces[index],
-                model,
-                budget,
-                options.seed,
-                options.threads,
-            );
-            print_row(model, name, &tally);
-            successes[index] = tally.success;
-            if model == Model::Skip1 {
-                single_sites[index] = tally.hits.iter().map(|hit| hit.sites[0].pc).collect();
+        for (v, victim) in scenario.victims.iter().enumerate() {
+            let mut combined = Combined::default();
+            for (index, case) in scenario.cases.iter().enumerate() {
+                let input = case.input;
+                let image = &get(victim.name)?.image;
+                combined.add(campaign(
+                    image,
+                    &image.boot(input, (scenario.policy)(&input)),
+                    &traces[v][index],
+                    model,
+                    budget,
+                    options.seed,
+                    options.threads,
+                ));
             }
-            if *name == PROTECTED && model.is_single_fault_gate() {
-                single += tally.success;
-            }
-            tallies[index].push((model, tally));
+            print_row(model, victim.name, &combined);
+            tallies[v].push((model, combined));
         }
-        rows.push((model, successes));
     }
-    println!("(* sampled; every other campaign is exhaustive)");
 
-    for (index, name) in VICTIMS.iter().enumerate() {
-        if !LISTED.contains(name) {
+    for (v, victim) in scenario.victims.iter().enumerate() {
+        let single = tallies[v]
+            .iter()
+            .filter(|(model, _)| model.is_single_fault_gate())
+            .map(|(_, combined)| combined.successes())
+            .sum();
+        results.push(VictimResult {
+            name: victim.name,
+            role: victim.role,
+            rows: tallies[v]
+                .iter()
+                .map(|(_, c)| (c.successes(), c.total.sampled))
+                .collect(),
+            single,
+        });
+        if victim.role == Role::Unprotected {
+            if single == 0 {
+                println!(
+                    "\nnote: no single fault succeeds on {} in this configuration: here the \
+                     scenario does not tell a protected image from an unprotected one",
+                    victim.name
+                );
+            }
             continue;
         }
         let mut reasons = [0u64; 10];
-        for (_, tally) in &tallies[index] {
-            for (total, count) in reasons.iter_mut().zip(tally.reasons) {
+        for (_, combined) in &tallies[v] {
+            for (total, count) in reasons.iter_mut().zip(combined.total.reasons) {
                 *total += count;
             }
         }
@@ -603,29 +748,65 @@ fn run_config(config: &Config, options: &Options) -> Result<ConfigResult, String
             .filter(|(_, count)| *count > 0)
             .map(|(name, count)| format!("{name} {count}"))
             .collect();
+        let name = victim.name;
         println!("\n{name}: what fired the handler: {}", fired.join(", "));
-        if tallies[index].iter().all(|(_, tally)| tally.success == 0) {
-            println!("{name}: no simulated fault unlocked the device.");
+        if tallies[v].iter().all(|(_, c)| c.successes() == 0) {
+            println!("{name}: no simulated fault succeeded.");
             continue;
         }
         println!("{name}: SUCCESSFUL FAULTS (address, word, instruction, function):");
-        for (model, tally) in &tallies[index] {
-            print_hits(*model, tally, &single_sites[index], get(name)?, options);
+        let single_sites: BTreeSet<u32> = tallies[v]
+            .iter()
+            .filter(|(model, _)| *model == Model::Skip1)
+            .flat_map(|(_, c)| c.total.hits.iter().map(|hit| hit.sites[0].pc))
+            .collect();
+        for (model, combined) in &tallies[v] {
+            print_hits(*model, combined, &single_sites, get(name)?, options);
         }
+        print_by_function(name, &tallies[v], &get(name)?.image);
     }
+    Ok(())
+}
+
+fn run_config(config: &Config, options: &Options) -> Result<ConfigResult, String> {
+    let started = Instant::now();
+    let built = build_firmware(&options.firmware_dir, config)?;
+
     println!(
-        "\n[{} done in {:.1}s]",
+        "\n=== {} =====================================================",
+        config.label()
+    );
+    let selftest_image = built
+        .get("selftest")
+        .ok_or("the firmware build did not produce 'selftest'")?;
+    let steps = selftest(&selftest_image.image)
+        .map_err(|e| format!("simulator self-test FAILED ({}): {e}", config.label()))?;
+    println!("simulator self-test: ok ({steps} instructions match the native run)");
+
+    let mut victims = Vec::new();
+    for scenario in SCENARIOS.iter().filter(|s| selected(s, options)) {
+        run_scenario(scenario, &built, options, &mut victims)
+            .map_err(|e| format!("{}: {e}", config.label()))?;
+    }
+    println!("\n(* sampled; every other campaign is exhaustive)");
+    println!(
+        "[{} done in {:.1}s]",
         config.label(),
         started.elapsed().as_secs_f64()
     );
     Ok(ConfigResult {
         config: config.clone(),
-        rows,
-        single,
+        victims,
     })
 }
 
-/// Baseline file: `<configuration> = <count>` lines, `#` comments.
+/// Key of a baseline line.
+fn baseline_key(image: &str, config: &Config) -> String {
+    format!("{image} {}", config.key())
+}
+
+/// Baseline file: `<image> <configuration> = <count>` lines, `#`
+/// comments.
 fn read_baseline(path: &Path) -> Result<BTreeMap<String, u64>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     // The numbers depend on the code the compiler generates.
@@ -649,11 +830,19 @@ fn read_baseline(path: &Path) -> Result<BTreeMap<String, u64>, String> {
         if line.is_empty() {
             continue;
         }
-        let entry = line
-            .split_once('=')
-            .and_then(|(key, count)| Some((key.trim().to_string(), count.trim().parse().ok()?)));
+        let entry = line.split_once('=').and_then(|(key, count)| {
+            let words: Vec<&str> = key.split_whitespace().collect();
+            let [image, config] = words[..] else {
+                return None;
+            };
+            let config = Config::parse(config).ok()?;
+            Some((baseline_key(image, &config), count.trim().parse().ok()?))
+        });
         let Some((key, count)) = entry else {
-            return Err(format!("{}: cannot parse '{line}'", path.display()));
+            return Err(format!(
+                "{}: cannot parse '{line}' (expected '<image> <configuration> = <count>')",
+                path.display()
+            ));
         };
         baseline.insert(key, count);
     }
@@ -663,17 +852,50 @@ fn read_baseline(path: &Path) -> Result<BTreeMap<String, u64>, String> {
 fn write_baseline(path: &Path, results: &[ConfigResult]) -> Result<(), String> {
     let mut text = format!(
         "# glitchshield campaign baseline.\n\
-         # Successful SINGLE faults (model a, one skipped instruction, plus model c,\n\
-         # one flipped instruction bit) on the pin_protected firmware, per build\n\
-         # configuration. The gate fails when a configuration exceeds its line.\n\
-         # A missing line means 0. The goal is to bring every line to 0.\n\
+         # Distinct successful SINGLE faults (model a, one skipped instruction, plus\n\
+         # model c, one flipped instruction bit; a fault that succeeds on several\n\
+         # inputs counts once) per gated firmware image and build configuration:\n\
+         #   <image> <configuration> = <count>\n\
+         # The gate fails when a line is exceeded. A missing line means 0.\n\
+         # The goal is to bring every line to 0.\n\
          # Measured with {} for {TARGET}.\n",
         rustc_version()
     );
-    for result in results {
-        text.push_str(&format!("{} = {}\n", result.config.key(), result.single));
+    for image in scenario::gated() {
+        text.push('\n');
+        for result in results {
+            for victim in result.victims.iter().filter(|v| v.name == image) {
+                text.push_str(&format!(
+                    "{} = {}\n",
+                    baseline_key(image, &result.config),
+                    victim.single
+                ));
+            }
+        }
     }
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// One table of the summary: a row per image, a column per configuration.
+fn print_table(title: &str, results: &[ConfigResult], cell: impl Fn(&VictimResult) -> String) {
+    println!("\n{title}");
+    print!("| {:<20} |", "image");
+    for result in results {
+        print!(" {:>8} |", result.config.key());
+    }
+    println!();
+    print!("|{}|", "-".repeat(22));
+    for _ in results {
+        print!("{}:|", "-".repeat(9));
+    }
+    println!();
+    for (row, victim) in results[0].victims.iter().enumerate() {
+        print!("| {:<20} |", victim.name);
+        for result in results {
+            print!(" {:>8} |", cell(&result.victims[row]));
+        }
+        println!();
+    }
 }
 
 fn main() -> ExitCode {
@@ -684,6 +906,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if !SCENARIOS.iter().any(|s| selected(s, &options)) || options.configs.is_empty() {
+        eprintln!("error: nothing to run (--only matches no image, or --configs is empty)");
+        return ExitCode::from(2);
+    }
+    if options.write_baseline.is_some() && (options.quick || !options.only.is_empty()) {
+        eprintln!("error: --write-baseline records a full run: no --quick, no --only");
+        return ExitCode::from(2);
+    }
     let baseline = match options.baseline.as_deref().map(read_baseline) {
         Some(Ok(baseline)) => Some(baseline),
         Some(Err(message)) => {
@@ -693,15 +923,13 @@ fn main() -> ExitCode {
         None => None,
     };
 
+    let started = Instant::now();
     println!("glitchshield fault-injection campaign");
     println!(
         "{} | target {TARGET} | {} mode | {} threads",
         rustc_version(),
         if options.quick { "quick" } else { "full" },
         options.threads
-    );
-    println!(
-        "A WRONG PIN ({WRONG_PIN:?}, the stored one is {STORED_PIN:?}, {PIN_LEN} bytes) is entered every time."
     );
 
     let mut results = Vec::new();
@@ -715,20 +943,20 @@ fn main() -> ExitCode {
         }
     }
 
-    println!("\n=== summary: successful attacks (unprotected / protected / gs_if! alone) ===");
-    print!("{:<22}", "fault model");
-    for result in &results {
-        print!(" {:>18}", result.config.key());
-    }
-    println!();
+    println!("\n=== summary: distinct successful faults per image and configuration ===");
+    println!("(a fault that succeeds on several inputs counts once; * sampled)");
+    print_table(
+        "single faults (a + c): what the gate looks at",
+        &results,
+        |victim| victim.single.to_string(),
+    );
     for (row, model) in Model::ALL.iter().enumerate() {
-        print!("{:<22}", model.label());
-        for result in &results {
-            let [unprotected, protected, gsif] = result.rows[row].1;
-            print!(" {:>18}", format!("{unprotected} / {protected} / {gsif}"));
-        }
-        println!();
+        print_table(&format!("model {}", model.label()), &results, |victim| {
+            let (successes, sampled) = victim.rows[row];
+            format!("{successes}{}", if sampled { "*" } else { "" })
+        });
     }
+    println!("\n[total: {:.1}s]", started.elapsed().as_secs_f64());
 
     if let Some(path) = &options.write_baseline {
         if let Err(message) = write_baseline(path, &results) {
@@ -739,28 +967,38 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    println!("\nGATE: successful single faults (models a + c) on {PROTECTED}");
+    println!("\nGATE: distinct successful single faults (models a + c) on the gated images");
     let mut failed = false;
+    let mut lower = false;
     for result in &results {
-        let key = result.config.key();
-        let allowed = baseline
-            .as_ref()
-            .map_or(0, |b| b.get(&key).copied().unwrap_or(0));
-        let verdict = if result.single > allowed {
-            failed = true;
-            "FAIL"
-        } else if result.single < allowed {
-            "ok, better than the baseline: lower it"
-        } else {
-            "ok"
-        };
-        println!(
-            "  {:<8} {:>4}   (tolerated: {allowed})   {verdict}",
-            key, result.single
-        );
+        for victim in result.victims.iter().filter(|v| v.role == Role::Protected) {
+            let allowed = baseline.as_ref().map_or(0, |b| {
+                b.get(&baseline_key(victim.name, &result.config))
+                    .copied()
+                    .unwrap_or(0)
+            });
+            let verdict = if victim.single > allowed {
+                failed = true;
+                "FAIL"
+            } else if victim.single < allowed {
+                lower = true;
+                "ok, better than the baseline"
+            } else {
+                "ok"
+            };
+            println!(
+                "  {:<20} {:<6} {:>4}   (tolerated: {allowed})   {verdict}",
+                victim.name,
+                result.config.key(),
+                victim.single
+            );
+        }
     }
     if baseline.is_none() {
         println!("  (strict mode: no --baseline given, nothing is tolerated)");
+    }
+    if lower {
+        println!("  (better than the baseline: lower it with --write-baseline)");
     }
     if failed {
         println!("GATE: FAIL");
