@@ -39,8 +39,6 @@
 //!   two computations, leaves a pair that is not a value.
 //! * `add` / `sub` / `inc` / `dec` wrap modulo the width; shift counts
 //!   greater than or equal to the width yield 0.
-//! * The `*Dual` types ([`SecU32Dual`], ...) keep two independent copies
-//!   in opposite polarity for the most critical words.
 
 use core::fmt;
 use core::ops;
@@ -91,7 +89,7 @@ pub fn range_check(addr: usize, size: usize, base: usize, limit: usize) -> GsBoo
 }
 
 macro_rules! secure_value {
-    ($(#[$doc:meta])* $name:ident, $dual:ident, $vt:ty, $st:ty, $wt:ty) => {
+    ($(#[$doc:meta])* $name:ident, $vt:ty, $st:ty, $wt:ty) => {
         $(#[$doc])*
         ///
         /// `get()` returns a plain integer, which is one bit-flip away
@@ -608,139 +606,6 @@ macro_rules! secure_value {
         secure_value!(@cmp $name, $vt, ge, ge_plain, ">=",
             |a, b| !Self::below(a, b), |ca, cb| !Self::below(cb, ca));
 
-        /// Two independent copies of a
-        #[doc = concat!("[`", stringify!($name), "`]")]
-        /// ("shadow copies"), for the most security-critical words.
-        ///
-        /// A single protected value survives a *coherent* corruption: the
-        /// same bit flipped in the value half and in the complement half
-        /// keeps `value ‖ !value` valid. Here the second copy holds the
-        /// complemented value (so its two halves are swapped with respect
-        /// to the first copy). The copies are cross-compared when the
-        /// value is decoded (`get`, `to_sec`, `verify`), and each of them
-        /// takes part in every comparison: a successful attack needs four
-        /// matching flips in two different words.
-        ///
-        /// ```
-        #[doc = concat!("use glitchshield::", stringify!($dual), ";")]
-        ///
-        #[doc = concat!("let mut exit_code = ", stringify!($dual), "::new(0);")]
-        /// exit_code.set(42);
-        /// exit_code.eq_plain(42).assert_true();
-        /// assert_eq!(exit_code.get(), 42);
-        /// ```
-        pub struct $dual {
-            /// Holds `value`.
-            a: $name,
-            /// Holds `!value`.
-            b: $name,
-        }
-
-        impl $dual {
-            /// Create a redundant protected value. `const`, so it can
-            /// initialize a `static` or a `const`.
-            #[inline]
-            pub const fn new(value: $vt) -> Self {
-                Self {
-                    a: $name::new(value),
-                    b: $name::new(!value),
-                }
-            }
-
-            /// Check both copies and cross-compare them.
-            pub fn verify(&self) {
-                self.a.verify();
-                self.b.verify();
-                if (self.a.lo() ^ self.b.lo()) != <$vt>::MAX {
-                    glitch_trigger(Reason::SecVal);
-                }
-                barrier();
-            }
-
-            /// Overwrite both copies.
-            pub fn set(&mut self, value: $vt) {
-                let arg = Volatile::new(value);
-                self.a.set(arg.get());
-                barrier();
-                self.b.set(!arg.get());
-            }
-
-            /// Overwrite with a protected value, copying its halves
-            /// independently (no decoding to a plain integer).
-            pub fn set_from(&mut self, value: &$name) {
-                let (v, c) = $name::sec_operand(value);
-                self.a.store_halves(v, c);
-                barrier();
-                let (v, c) = $name::sec_operand(value);
-                self.b.store_halves(c, v);
-            }
-
-            /// Verify and cross-compare, then decode to a plain
-            /// (unprotected) integer.
-            #[must_use]
-            pub fn get(&self) -> $vt {
-                self.verify();
-                self.a.lo()
-            }
-
-            /// Verify and cross-compare, then return a single protected
-            /// value for further hardened computation.
-            #[must_use]
-            pub fn to_sec(&self) -> $name {
-                self.verify();
-                self.a.clone()
-            }
-
-            /// Hardened equality with a plain value, decided on each
-            /// copy. The two decisions are combined bitwise: if the
-            /// copies disagree the result is neither TRUE nor FALSE, and
-            /// is refused where it is used.
-            pub fn eq_plain(&self, plain: $vt) -> GsBool {
-                let p = Volatile::new(plain);
-                let r1 = self.a.eq_plain(p.get());
-                barrier();
-                let r2 = self.b.eq_plain(!p.get());
-                // TRUE & TRUE, FALSE & FALSE, or no encoding at all
-                GsBool::from_raw(r1.to_raw() & r2.to_raw())
-            }
-
-            /// Hardened equality with a protected value, as
-            /// [`eq_plain`](Self::eq_plain).
-            pub fn eq(&self, other: &$name) -> GsBool {
-                let r1 = self.a.eq(other);
-                barrier();
-                let (v, c) = $name::sec_operand(other);
-                let r2 = self.b.decide_eq((c, v));
-                GsBool::from_raw(r1.to_raw() & r2.to_raw())
-            }
-        }
-
-        impl From<$vt> for $dual {
-            /// Run-time constructor: [`new`](Self::new) followed by
-            /// [`set`](Self::set).
-            fn from(value: $vt) -> Self {
-                let mut s = Self::new(value);
-                s.set(value);
-                s
-            }
-        }
-
-        impl Clone for $dual {
-            /// Copies each copy independently, as stored.
-            fn clone(&self) -> Self {
-                Self {
-                    a: self.a.clone(),
-                    b: self.b.clone(),
-                }
-            }
-        }
-
-        impl fmt::Debug for $dual {
-            /// Prints the value half of the first copy without verifying.
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_tuple(stringify!($dual)).field(&self.a.lo()).finish()
-            }
-        }
     };
 
     (@binop $name:ident, $vt:ty, $tr:ident, $tr_fn:ident, $tra:ident, $tra_fn:ident,
@@ -832,7 +697,6 @@ macro_rules! secure_value {
 secure_value!(
     /// Integrity-protected `u8`, stored as `value | !value << 8` in a `u16`.
     SecU8,
-    SecU8Dual,
     u8,
     u16,
     u64
@@ -840,7 +704,6 @@ secure_value!(
 secure_value!(
     /// Integrity-protected `u16`, stored as `value | !value << 16` in a `u32`.
     SecU16,
-    SecU16Dual,
     u16,
     u32,
     u64
@@ -868,7 +731,6 @@ secure_value!(
     /// });
     /// ```
     SecU32,
-    SecU32Dual,
     u32,
     u64,
     u64
@@ -885,7 +747,6 @@ secure_value!(
     /// total.gt_plain(u32::MAX as u64).assert_true();
     /// ```
     SecU64,
-    SecU64Dual,
     u64,
     u128,
     u128
@@ -905,7 +766,6 @@ secure_value!(
     /// offset.in_range(9, 0, buf.len()).assert_false();
     /// ```
     SecUsize,
-    SecUsizeDual,
     usize,
     UsizeStore,
     UsizeWide
@@ -922,7 +782,7 @@ mod tests {
     }
 
     macro_rules! width_tests {
-        ($mod:ident, $name:ident, $dual:ident, $vt:ty) => {
+        ($mod:ident, $name:ident, $vt:ty) => {
             mod $mod {
                 use super::*;
 
@@ -1072,34 +932,9 @@ mod tests {
                 }
 
                 #[test]
-                fn dual() {
-                    panic_on_glitch();
-                    static INIT: $dual = $dual::new(0x5A);
-                    assert_eq!(INIT.get(), 0x5A);
-                    for &x in &SAMPLES {
-                        let mut d = $dual::new(x);
-                        d.verify();
-                        assert_eq!(d.get(), x);
-                        assert_eq!(d.clone().get(), x);
-                        assert_eq!(d.to_sec().get(), x);
-                        assert_eq!($dual::from(x).get(), x);
-                        for &y in &SAMPLES {
-                            assert_eq!(d.eq_plain(y), b(x == y));
-                            assert_eq!(d.eq(&$name::new(y)), b(x == y));
-                            d.set(y);
-                            assert_eq!(d.get(), y);
-                            d.set_from(&$name::new(x));
-                            assert_eq!(d.get(), x);
-                        }
-                    }
-                }
-
-                #[test]
                 fn debug() {
                     let a = $name::new(0x5A);
                     assert_eq!(std::format!("{a:?}"), concat!(stringify!($name), "(90)"));
-                    let d = $dual::new(0x5A);
-                    assert_eq!(std::format!("{d:?}"), concat!(stringify!($dual), "(90)"));
                 }
 
                 fn flip_lo(a: &mut $name) {
@@ -1183,11 +1018,6 @@ mod tests {
                     .in_range_sec(&$name::new(0), &a, &$name::new(1)));
                 corrupt!(corrupted_in_range_limit, flip_hi, |a, _g| $name::new(0)
                     .in_range_sec(&$name::new(0x5B), &$name::new(0), &a));
-                corrupt!(corrupted_dual_set_from, flip_lo, |a, _g| {
-                    let mut d = $dual::new(0);
-                    d.set_from(&a);
-                    d.get()
-                });
 
                 /// A decision that the corruption does not change is
                 /// given, not refused; a result that the corruption
@@ -1201,7 +1031,6 @@ mod tests {
                     a.gt_plain(3).assert_true();
                     assert_eq!(a.or_plain(1).get(), 0x5B);
                 }
-                corrupt!(corrupted_dual_eq, flip_hi, |a, _g| $dual::new(0x5A).eq(&a));
 
                 #[test]
                 #[should_panic(expected = "glitch: SecVal")]
@@ -1241,47 +1070,15 @@ mod tests {
                     // documents the limit of one copy: still "valid"
                     assert_eq!(a.get(), 0x5B);
                 }
-
-                macro_rules! corrupt_dual {
-                    ($test:ident, $field:ident, $flip:ident, |$d:ident| $use:expr) => {
-                        #[test]
-                        #[should_panic(expected = "glitch: SecVal")]
-                        fn $test() {
-                            panic_on_glitch();
-                            let mut $d = $dual::new(0x5A);
-                            $flip(&mut $d.$field);
-                            let _ = $use;
-                        }
-                    };
-                }
-
-                corrupt_dual!(dual_coherent_flip_a, a, flip_coherent, |d| d.get());
-                corrupt_dual!(dual_coherent_flip_b, b, flip_coherent, |d| d.get());
-                corrupt_dual!(dual_flip_a_verify, a, flip_lo, |d| d.verify());
-                /// The two copies decide differently: no encoding.
-                #[test]
-                fn dual_copies_disagree() {
-                    panic_on_glitch();
-                    let mut d = $dual::new(0x5A);
-                    flip_coherent(&mut d.b);
-                    let r = d.eq_plain(0x5A);
-                    assert!(r != GsBool::TRUE && r != GsBool::FALSE);
-                    let mut d = $dual::new(0x5A);
-                    flip_coherent(&mut d.a);
-                    let r = d.eq(&$name::new(0x5A));
-                    assert!(r != GsBool::TRUE && r != GsBool::FALSE);
-                }
-                corrupt_dual!(dual_flip_b_to_sec, b, flip_hi, |d| d.to_sec());
-                corrupt_dual!(dual_flip_a_clone, a, flip_coherent, |d| d.clone().get());
             }
         };
     }
 
-    width_tests!(w8, SecU8, SecU8Dual, u8);
-    width_tests!(w16, SecU16, SecU16Dual, u16);
-    width_tests!(w32, SecU32, SecU32Dual, u32);
-    width_tests!(w64, SecU64, SecU64Dual, u64);
-    width_tests!(wsize, SecUsize, SecUsizeDual, usize);
+    width_tests!(w8, SecU8, u8);
+    width_tests!(w16, SecU16, u16);
+    width_tests!(w32, SecU32, u32);
+    width_tests!(w64, SecU64, u64);
+    width_tests!(wsize, SecUsize, usize);
 
     #[test]
     fn usize_range_check() {

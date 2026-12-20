@@ -414,16 +414,9 @@ pub const TABLE: &[Row] = &[
         ],
         "three ordering comparisons per domain",
     ),
-    // ------------------------------------------------ SecU64, SecU32Dual
+    // ------------------------------------------------ SecU64
     row("gs_probe_secu64_verify", &[Guards(1)], ""),
     row("gs_probe_secu64_add", &[], ""),
-    row("gs_probe_secu32dual_verify", &[Guards(3)], ""),
-    row("gs_probe_secu32dual_get", &[Guards(3)], ""),
-    row("gs_probe_secu32dual_set", &[], ""),
-    row("gs_probe_secu32dual_set_from", &[], ""),
-    row("gs_probe_secu32dual_to_sec", &[Guards(3)], ""),
-    row("gs_probe_secu32dual_eq", &[Guards(2), BranchFree], ""),
-    row("gs_probe_secu32dual_eq_plain", &[Guards(2), BranchFree], ""),
     // ---------------------------------------------------------------- ct
     row(
         "gs_probe_ct_eq",

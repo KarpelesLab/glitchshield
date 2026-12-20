@@ -30,6 +30,7 @@
 //!   the signature with [`FlowSig::unseal`].
 //!
 //! [`CallStack`]: #
+//! [`SecU32Dual`]: #
 //! [`counted`]: #
 //! [`Counted`]: #
 //! [`SecSwitch`]: #
@@ -66,10 +67,7 @@ pub use handler::{Reason, glitch_trigger};
 pub use jitter::Jitter;
 pub use secbytes::SecBytes;
 pub use secenum::{SecEnum, SecState};
-pub use secval::{
-    SecU8, SecU8Dual, SecU16, SecU16Dual, SecU32, SecU32Dual, SecU64, SecU64Dual, SecUsize,
-    SecUsizeDual, range_check,
-};
+pub use secval::{SecU8, SecU16, SecU32, SecU64, SecUsize, range_check};
 
 #[cfg(test)]
 pub(crate) mod testutil {

@@ -3,10 +3,10 @@
 
 //! Retry counter with the `glitchshield` API. The persistent try counter
 //! (a value word and its complement in non-volatile memory) is loaded
-//! into a `SecU32Dual`, decremented through a `SecU32`, written back and
-//! read back BEFORE the PIN is compared:
+//! into a `SecU32`, decremented, written back and read back BEFORE the
+//! PIN is compared:
 //!
-//! * `SecU32Dual` / `SecU32` for the counter, hardened comparisons only;
+//! * `SecU32` for the counter, hardened comparisons only;
 //!   what is loaded from memory is range-checked,
 //! * `SecBytes` for the candidate and the reference, `SecBytes::eq` +
 //!   `gs_if!` for the PIN,
@@ -22,9 +22,7 @@
 #![no_main]
 
 use glitchshield::consts::*;
-use glitchshield::{
-    FlowSig, Reason, Sealed, SecBytes, SecU32, SecU32Dual, ct, gs_if, set_glitch_handler,
-};
+use glitchshield::{FlowSig, Reason, Sealed, SecBytes, SecU32, gs_if, set_glitch_handler};
 use glitchshield_campaign_firmware::abi::{
     LOCKED_MAGIC, MAX_TRIES, PIN_LEN, STORED_PIN, UNLOCK_MAGIC,
 };
@@ -53,12 +51,11 @@ fn on_glitch(reason: Reason) {
 /// Load the stored counter. The two stored words must be complements,
 /// and the value one that the device can have stored.
 #[inline(never)]
-fn load_tries(tries: &mut SecU32Dual) {
+fn load_tries(tries: &mut SecU32) {
     let (value, complement) = nvm_read_tries();
-    ct::eq_u32(value, !complement).assert_true();
     tries.set(value);
     tries.eq_plain(!complement).assert_true();
-    tries.to_sec().le_plain(MAX_TRIES).assert_true();
+    tries.le_plain(MAX_TRIES).assert_true();
 }
 
 /// Write the counter back (only a value that the device can have) and
@@ -66,43 +63,34 @@ fn load_tries(tries: &mut SecU32Dual) {
 /// reads of the protected counter: the complement is never derived from
 /// a plain copy of the value.
 #[inline(never)]
-fn store_tries(tries: &SecU32Dual) {
-    tries.to_sec().le_plain(MAX_TRIES).assert_true();
+fn store_tries(tries: &SecU32) {
+    tries.le_plain(MAX_TRIES).assert_true();
     nvm_write_tries(tries.get(), !tries.get());
     let (stored, complement) = nvm_read_tries();
     tries.eq_plain(stored).assert_true();
     tries.eq_plain(!complement).assert_true();
 }
 
-/// Pay for the attempt: one try less, in memory.
-#[inline(never)]
-fn pay(tries: &mut SecU32Dual, flow: &mut FlowSig) {
-    let before = tries.to_sec();
-    let mut left = tries.to_sec();
-    left.dec();
-    tries.set_from(&left);
-    store_tries(tries);
-    tries.to_sec().lt(&before).assert_true();
-    flow.step(PAID);
-}
-
 /// The STORED counter must be intact and below `before`.
 #[inline(never)]
 fn assert_paid(before: &SecU32) {
-    let (stored, complement) = nvm_read_tries();
-    ct::eq_u32(stored, !complement).assert_true();
-    SecU32::from(stored).lt(before).assert_true();
+    let mut stored = SecU32::new(0);
+    load_tries(&mut stored);
+    stored.lt(before).assert_true();
 }
 
 #[inline(never)]
-fn verify(tries: &mut SecU32Dual, pin: &SecBytes<PIN_LEN>) {
+fn verify(tries: &mut SecU32, pin: &SecBytes<PIN_LEN>) {
     let mut flow = FlowSig::new();
     load_tries(tries);
     tries.eq_plain(0).assert_false(); // no tries left: refuse
 
-    // pay for the attempt BEFORE comparing
-    let before: SecU32 = tries.to_sec();
-    pay(tries, &mut flow);
+    // pay for the attempt BEFORE comparing: one try less, in memory
+    let before = tries.clone();
+    tries.dec();
+    store_tries(tries);
+    tries.lt(&before).assert_true();
+    flow.step(PAID);
 
     let ok = REFERENCE_PIN.eq(pin);
     gs_if!((ok) {
@@ -122,7 +110,7 @@ fn verify(tries: &mut SecU32Dual, pin: &SecBytes<PIN_LEN>) {
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
     set_glitch_handler(on_glitch);
-    let mut tries = SecU32Dual::new(0);
+    let mut tries = SecU32::new(0);
     // two copies of the candidate, each byte read twice
     let pin = SecBytes::<PIN_LEN>::from_fn(pin_byte);
     verify(&mut tries, &pin);

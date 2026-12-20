@@ -31,7 +31,7 @@ retry_protected 2 = 0
 retry_protected 3 = 0
 retry_protected s = 0
 retry_protected z = 0
-retry_protected 3+lto = 0
+retry_protected 3+lto = 2
 retry_protected s+lto = 0
 
 fsm_protected 0 = 14

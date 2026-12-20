@@ -19,8 +19,8 @@
 
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
-    FlowSig, GsBool, Jitter, Reason, Sealed, SecBytes, SecState, SecU32, SecU32Dual, SecU64,
-    StepCounter, counted_fold, ct, gs_enum, gs_if, range_check,
+    FlowSig, GsBool, Jitter, Reason, Sealed, SecBytes, SecState, SecU32, SecU64, StepCounter,
+    counted_fold, ct, gs_enum, gs_if, range_check,
 };
 
 gs_enum! {
@@ -256,7 +256,7 @@ pub extern "C" fn gs_probe_secu32_shr(out: &mut SecU32, a: &SecU32, n: u8) {
     *out = a.shr(n);
 }
 
-// ---------------------------------------------------- SecU64, SecU32Dual
+// ---------------------------------------------------- SecU64
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_secu64_verify(v: &SecU64) {
@@ -266,41 +266,6 @@ pub extern "C" fn gs_probe_secu64_verify(v: &SecU64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_secu64_add(out: &mut SecU64, a: &SecU64, b: &SecU64) {
     *out = a.add(b);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32dual_verify(v: &SecU32Dual) {
-    v.verify();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32dual_get(v: &SecU32Dual) -> u32 {
-    v.get()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32dual_set(v: &mut SecU32Dual, value: u32) {
-    v.set(value);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32dual_set_from(v: &mut SecU32Dual, value: &SecU32) {
-    v.set_from(value);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32dual_to_sec(out: &mut SecU32, v: &SecU32Dual) {
-    *out = v.to_sec();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32dual_eq(v: &SecU32Dual, other: &SecU32) -> u32 {
-    v.eq(other).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32dual_eq_plain(v: &SecU32Dual, plain: u32) -> u32 {
-    v.eq_plain(plain).to_raw()
 }
 
 // -------------------------------------------------------------------- ct
