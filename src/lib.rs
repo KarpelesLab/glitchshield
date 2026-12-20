@@ -29,37 +29,16 @@
 //!   [`FlowSig`] and let the protected action take what it needs from
 //!   the signature with [`FlowSig::unseal`].
 //!
-//! ## Drop guards and panics
-//!
-//! [`counted`] returns a guard that checks in `Drop`. A `no_std` crate
-//! cannot tell a normal scope exit from a panic unwinding through the
-//! scope, so by default **the check runs in both cases**:
-//!
-//! * With `panic = "abort"` (what embedded targets use) nothing unwinds
-//!   and the question does not arise.
-//! * With `panic = "unwind"`, a panic that leaves a guarded loop is
-//!   handled as the early exit it is: a [`Counted`] loop that did not
-//!   finish calls the glitch handler ([`Reason::Step`]). The handler then
-//!   runs *during* the unwinding: if it returns, the thread parks in the
-//!   containment loop for good, and if it panics, the process aborts (a
-//!   panic in a destructor during unwinding). Either is a contained
-//!   reaction; neither lets the original panic be caught.
-//! * The cargo feature **`unwind`** (hosted builds: it links `std`) makes
-//!   the guard skip its check while the thread is panicking, so that the
-//!   original panic propagates and can be caught or reported, e.g. in the
-//!   test suite of an application. It trades detection for that: a fault
-//!   that diverts execution into a panic inside a guarded loop is no
-//!   longer seen by the guard. Do not enable it in production firmware,
-//!   and, like `link-handler`, never from a library.
-//!
 //! [`CallStack`]: #
+//! [`counted`]: #
+//! [`Counted`]: #
 //! [`SecSwitch`]: #
 //! [`CallStack::enter`]: #
 //! [`CallStack::disarm_verify`]: #
 //! [`CallGuard`]: #
 #![no_std]
 
-#[cfg(any(test, feature = "unwind"))]
+#[cfg(test)]
 extern crate std;
 
 pub mod consts;
@@ -76,7 +55,7 @@ mod volatile;
 
 #[doc(hidden)]
 pub use flow::__private;
-pub use flow::{Counted, StepCounter, Tracked, counted, counted_fold};
+pub use flow::{StepCounter, counted_fold};
 pub use flowsig::{FlowSig, Sealed};
 pub use gsbool::GsBool;
 #[cfg(all(test, feature = "link-handler"))]
@@ -91,22 +70,6 @@ pub use secval::{
     SecU8, SecU8Dual, SecU16, SecU16Dual, SecU32, SecU32Dual, SecU64, SecU64Dual, SecUsize,
     SecUsizeDual, range_check,
 };
-
-/// Whether the drop guards must skip their check because a panic is
-/// unwinding through them: only detectable with `std` (feature `unwind`,
-/// and this crate's own unit tests, whose handler panics). Always `false`
-/// otherwise: see "Drop guards and panics" in the crate documentation.
-#[inline(always)]
-pub(crate) fn unwinding() -> bool {
-    #[cfg(any(test, feature = "unwind"))]
-    {
-        std::thread::panicking()
-    }
-    #[cfg(not(any(test, feature = "unwind")))]
-    {
-        false
-    }
-}
 
 #[cfg(test)]
 pub(crate) mod testutil {

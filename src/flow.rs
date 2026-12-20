@@ -1,6 +1,6 @@
 //! Flow-control protection: redundant branches and step counters.
 
-use crate::gsbool::{GsBool, assert_bool};
+use crate::gsbool::assert_bool;
 use crate::handler::{Reason, glitch_trigger};
 use crate::secval::SecU32;
 use crate::volatile::{Volatile, barrier};
@@ -21,7 +21,7 @@ use crate::volatile::{Volatile, barrier};
 /// assert!(allowed);
 /// ```
 ///
-/// The condition, in parentheses, is either a [`GsBool`] or a plain
+/// The condition, in parentheses, is either a [`GsBool`](crate::GsBool) or a plain
 /// `bool` expression. The `else` block is optional. Like a regular `if`,
 /// the macro is an expression, and `return` / `break` / `continue` inside
 /// the **blocks** behave as usual.
@@ -38,7 +38,7 @@ use crate::volatile::{Volatile, barrier};
 ///    encoding ([`Reason::Branch`]); the `else` arm, which is also where
 ///    anything that is not `TRUE` arrives, requires the first slot to
 ///    hold `FALSE` as well. A condition that is no encoding
-///    ([`GsBool::UNKNOWN`], a corrupted word) therefore ends there.
+///    ([`GsBool::UNKNOWN`](crate::GsBool::UNKNOWN), a corrupted word) therefore ends there.
 ///
 /// A `GsBool` condition is never converted to a `bool`: the only plain
 /// comparisons are the ones against the hardened encodings above.
@@ -237,8 +237,11 @@ pub mod __private {
 /// steps.verify(expected);
 /// ```
 ///
-/// For `for` loops, [`counted`] wraps the iterator and does the whole
-/// thing, and [`track`](Self::track) counts into an existing counter.
+/// **What it does not prove.** The count proves that the loop ran that
+/// many times; it cannot see a fault inside one body. If the loop
+/// transforms a state round after round, and one round less is a
+/// security problem, use [`counted_fold`], which binds the count to the
+/// data.
 #[derive(Debug)]
 pub struct StepCounter {
     count: SecU32,
@@ -252,11 +255,6 @@ impl StepCounter {
         }
     }
 
-    /// Reset to zero.
-    pub fn reset(&mut self) {
-        self.count.set(0);
-    }
-
     /// Count one step.
     pub fn next(&mut self) {
         self.count.inc();
@@ -267,112 +265,13 @@ impl StepCounter {
     pub fn verify(&self, expected: u32) {
         assert_bool(self.count.eq_plain(expected), Reason::Step);
     }
-
-    /// Wrap an iterator so that every item it yields counts one step.
-    ///
-    /// Nothing is verified automatically: call [`verify`](Self::verify)
-    /// afterwards. Unlike [`counted`], this allows a legitimate `break`
-    /// and one counter can accumulate the steps of several loops.
-    ///
-    /// ```
-    /// use glitchshield::StepCounter;
-    ///
-    /// let mut steps = StepCounter::new();
-    /// let mut sum = 0;
-    /// for x in steps.track([1, 2, 3]) {
-    ///     sum += x;
-    /// }
-    /// for x in steps.track(0..4) {
-    ///     sum += x;
-    /// }
-    /// steps.verify(7);
-    /// assert_eq!(sum, 12);
-    /// ```
-    pub fn track<I: IntoIterator>(&mut self, iter: I) -> Tracked<'_, I::IntoIter> {
-        Tracked {
-            inner: iter.into_iter(),
-            steps: self,
-        }
-    }
-}
-
-/// Iterator returned by [`StepCounter::track`].
-#[derive(Debug)]
-pub struct Tracked<'a, I> {
-    inner: I,
-    steps: &'a mut StepCounter,
-}
-
-impl<I: Iterator> Iterator for Tracked<'_, I> {
-    type Item = I::Item;
-
-    fn next(&mut self) -> Option<I::Item> {
-        let item = self.inner.next()?;
-        self.steps.next();
-        Some(item)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-/// Guard a `for` loop that must run **exactly** `expected` times.
-///
-/// The returned iterator counts the items it yields in a [`StepCounter`]
-/// and records that the underlying iterator was run to exhaustion. When
-/// it is dropped, i.e. when the `for` loop is left by any path, it
-/// triggers ([`Reason::Step`]) unless the loop was exhausted *and* the
-/// count equals `expected`. A loop cut short by a glitch on its exit
-/// test, or run on a corrupted bound, is therefore detected.
-///
-/// ```
-/// use glitchshield::counted;
-///
-/// let key = [0x11u8; 16];
-/// let mut acc = 0u8;
-/// for byte in counted(&key, 16) {
-///     acc ^= byte;
-/// }
-/// assert_eq!(acc, 0);
-/// ```
-///
-/// Leaving the loop early with `break` or `return` triggers as well: use
-/// [`StepCounter::track`] when early exits are legitimate.
-///
-/// **What it does not prove.** The check proves that the loop *header*
-/// ran `expected + 1` times; it cannot see a fault inside one body. If
-/// the loop transforms a state round after round, and one round less is
-/// a security problem, use [`counted_fold`], which binds the count to
-/// the data.
-///
-/// # Panics in the loop body
-///
-/// The check lives in `Drop`, so it also runs while a panic unwinds out
-/// of the loop body (`panic = "unwind"` builds): the loop was left early,
-/// and the handler is called ([`Reason::Step`]) *during the unwinding*.
-/// A handler that returns then parks the thread in the containment loop;
-/// a handler that panics aborts the process (double panic). With
-/// `panic = "abort"`, as on embedded targets, none of this applies.
-///
-/// The cargo feature `unwind` (hosted builds only) skips the check while
-/// the thread is panicking, so the original panic propagates; see "Drop
-/// guards and panics" in the crate documentation for what that gives up.
-pub fn counted<I: IntoIterator>(iter: I, expected: u32) -> Counted<I::IntoIter> {
-    Counted {
-        inner: iter.into_iter(),
-        steps: StepCounter::new(),
-        // run-time value: re-checked against a second copy
-        expected: SecU32::from(expected),
-        exhausted: SecU32::new(GsBool::FALSE.to_raw()),
-    }
 }
 
 /// A loop that must run **exactly** `ROUNDS` times *and whose every
 /// round must do its work*: `state = round(i, state)` for `i` in
 /// `0..ROUNDS`, returning the final state.
 ///
-/// [`counted`] proves that the loop header ran the expected number of
+/// A [`StepCounter`] proves that the loop ran the expected number of
 /// times. It cannot see a fault inside one body: where the body is a
 /// call (a hash, a cipher round, a key-stretching step), skipping that
 /// one call, or the move of its result, in one iteration leaves a state
@@ -398,7 +297,7 @@ pub fn counted<I: IntoIterator>(iter: I, expected: u32) -> Counted<I::IntoIter> 
 /// stored twice (`2 * size_of::<T>()` bytes of stack). `round` must be
 /// deterministic and free of side effects that must not happen twice.
 /// The doubling is what a skipped call costs to see; where only the
-/// *count* matters, [`counted`] is the cheaper tool.
+/// *count* matters, a [`StepCounter`] is the cheaper tool.
 ///
 /// ```
 /// use glitchshield::counted_fold;
@@ -458,58 +357,6 @@ const FOLD_FIRST: u32 = 0x0001_0001;
 /// What the second computation adds.
 const FOLD_SECOND: u32 = 0x0010_0100;
 
-/// Iterator returned by [`counted`]; verifies the trip count when
-/// dropped.
-#[derive(Debug)]
-pub struct Counted<I> {
-    inner: I,
-    steps: StepCounter,
-    expected: SecU32,
-    /// Raw [`GsBool`]: `TRUE` once `inner` returned `None`.
-    exhausted: SecU32,
-}
-
-impl<I> Counted<I> {
-    /// End the guarded loop explicitly (same as dropping the iterator):
-    /// triggers ([`Reason::Step`]) unless it ran exactly the expected
-    /// number of times.
-    pub fn finish(self) {}
-}
-
-impl<I: Iterator> Iterator for Counted<I> {
-    type Item = I::Item;
-
-    fn next(&mut self) -> Option<I::Item> {
-        match self.inner.next() {
-            Some(item) => {
-                self.steps.next();
-                Some(item)
-            }
-            None => {
-                self.exhausted.set(GsBool::TRUE.to_raw());
-                None
-            }
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<I> Drop for Counted<I> {
-    fn drop(&mut self) {
-        // Only ever true with the `unwind` feature, or in this crate's
-        // own tests (whose handler panics: do not turn the unwinding of
-        // a failed test into an abort).
-        if crate::unwinding() {
-            return;
-        }
-        assert_bool(GsBool::from_raw(self.exhausted.get()), Reason::Step);
-        assert_bool(self.steps.count.eq(&self.expected), Reason::Step);
-    }
-}
-
 impl Default for StepCounter {
     fn default() -> Self {
         Self::new()
@@ -519,6 +366,7 @@ impl Default for StepCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GsBool;
     use crate::testutil::panic_on_glitch;
 
     fn classify(x: u32) -> u32 {
@@ -589,100 +437,6 @@ mod tests {
         gs_if!((flaky()) {});
     }
 
-    #[test]
-    fn tracked_loops() {
-        panic_on_glitch();
-        let mut st = StepCounter::new();
-        let mut sum = 0;
-        for x in st.track(1..=4) {
-            sum += x;
-        }
-        for x in st.track([10, 20, 30]) {
-            if x == 20 {
-                break; // allowed: nothing is verified on drop
-            }
-            sum += x;
-        }
-        assert_eq!(sum, 20);
-        st.verify(6);
-    }
-
-    #[test]
-    fn counted_loop_ok() {
-        panic_on_glitch();
-        let mut sum = 0;
-        for x in counted(0..10u32, 10) {
-            sum += x;
-        }
-        assert_eq!(sum, 45);
-        for _ in counted(core::iter::empty::<u8>(), 0) {}
-        let mut it = counted([1u8, 2], 2);
-        assert_eq!(it.size_hint(), (2, Some(2)));
-        assert_eq!((it.next(), it.next(), it.next()), (Some(1), Some(2), None));
-        it.finish();
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Step")]
-    fn counted_loop_short_circuited() {
-        panic_on_glitch();
-        for x in counted(0..10u32, 10) {
-            if x == 7 {
-                break; // what a glitched exit test looks like
-            }
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Step")]
-    fn counted_loop_never_entered() {
-        panic_on_glitch();
-        let it = counted(0..10u32, 10);
-        it.finish();
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Step")]
-    fn counted_loop_corrupted_bound() {
-        panic_on_glitch();
-        // the range was built from a corrupted length
-        for _ in counted(0..9u32, 10) {}
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Step")]
-    fn counted_loop_too_long() {
-        panic_on_glitch();
-        for _ in counted(0..11u32, 10) {}
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Step")]
-    fn counted_loop_exhausted_flag_corrupted() {
-        panic_on_glitch();
-        let mut it = counted(0..0u32, 0);
-        assert_eq!(it.next(), None);
-        it.exhausted.set(GsBool::TRUE.to_raw() ^ 1);
-        it.finish();
-    }
-
-    /// The skip that `cfg(test)` and the `unwind` feature enable: a panic
-    /// in the body of a guarded loop propagates as itself. (The default
-    /// behaviour, without the skip, is covered by `tests/drop_guards.rs`.)
-    #[test]
-    fn counted_loop_body_panics() {
-        panic_on_glitch();
-        let caught = std::panic::catch_unwind(|| {
-            for x in counted(0..10u32, 10) {
-                if x == 3 {
-                    std::panic::resume_unwind(std::boxed::Box::new("body"));
-                }
-            }
-        });
-        let payload = caught.expect_err("the body panicked");
-        assert_eq!(payload.downcast_ref::<&str>().copied(), Some("body"));
-    }
-
     fn mix(x: u32) -> u32 {
         (x ^ (x >> 15)).wrapping_mul(0x2C1B_3C6D).wrapping_add(1)
     }
@@ -731,8 +485,6 @@ mod tests {
             st.next();
         }
         st.verify(7);
-        st.reset();
-        st.verify(0);
     }
 
     #[test]

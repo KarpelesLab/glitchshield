@@ -20,7 +20,7 @@
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
     FlowSig, GsBool, Jitter, Reason, Sealed, SecBytes, SecState, SecU32, SecU32Dual, SecU64,
-    StepCounter, counted, counted_fold, ct, gs_enum, gs_if, range_check,
+    StepCounter, counted_fold, ct, gs_enum, gs_if, range_check,
 };
 
 gs_enum! {
@@ -376,17 +376,6 @@ pub extern "C" fn gs_probe_if_gsbool(cond: u32) -> u32 {
     })
 }
 
-/// A `for` loop guarded by `counted`: the trip count is verified when the
-/// iterator is dropped.
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_counted(data: &[u8], expected: u32) -> u32 {
-    let mut acc = 0u32;
-    for byte in counted(data, expected) {
-        acc = acc.wrapping_add(*byte as u32);
-    }
-    acc
-}
-
 /// One round of an opaque mixer, out of line: the body of the fold is a
 /// call, the case `counted_fold` exists for.
 #[inline(never)]
@@ -403,16 +392,6 @@ pub extern "C" fn gs_probe_counted_fold(init: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_step_verify(steps: &StepCounter, expected: u32) {
     steps.verify(expected);
-}
-
-/// A loop counted into an existing counter: nothing is verified here.
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_step_track(steps: &mut StepCounter, data: &[u8]) -> u32 {
-    let mut acc = 0u32;
-    for byte in steps.track(data) {
-        acc = acc.wrapping_add(*byte as u32);
-    }
-    acc
 }
 
 // -------------------------------------------------------------- SecState

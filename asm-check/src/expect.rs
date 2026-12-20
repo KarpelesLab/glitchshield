@@ -495,11 +495,6 @@ pub const TABLE: &[Row] = &[
         "a GsBool condition is never converted to a bool; each arm checks the second evaluation",
     ),
     row(
-        "gs_probe_counted",
-        &[Guards(4), Consts(&[TRUE])],
-        "expected.set at construction; per item: steps.inc; at exhaustion: exhausted.set; at drop: exhausted and count checks. The exhausted flag is a TRUE stored by a branch, by design: the count check is what a skipped loop fails",
-    ),
-    row(
         "gs_probe_counted_fold",
         &[Guards(2), Calls("probe_round", 2)],
         "",
@@ -509,12 +504,6 @@ pub const TABLE: &[Row] = &[
         &[Guards(2), Consts(&[TRUE])],
         "eq_plain + assert_bool",
     ),
-    row(
-        "gs_probe_step_track",
-        &[],
-        "one inc per item; nothing is verified by the iterator itself",
-    ),
-    // ---------------------------------------------------------- SecState
     row(
         "gs_probe_state_verify",
         &[Guards(3), Consts(&[TRUE, FALSE, !TRUE])],
@@ -660,12 +649,10 @@ pub const UNPROBED: &[(&str, &str)] = &[
     ("flowsig::expect", "const arithmetic"),
     ("flowsig::seal", "const arithmetic"),
     // a single SecU32::set (gs_probe_secu32_set)
-    ("flow::reset", "one SecU32::set"),
     // One SecU32::inc. A wrapper for it is the same machine code as
     // gs_probe_secu32_inc, and the compiler then merges the two symbols.
     ("flow::next", "one SecU32::inc: gs_probe_secu32_inc"),
     // the same code as a probed function
-    ("flow::finish", "drops the iterator: gs_probe_counted"),
     (
         "flow::branch_slot",
         "gs_if! support, probed through gs_probe_if_*",

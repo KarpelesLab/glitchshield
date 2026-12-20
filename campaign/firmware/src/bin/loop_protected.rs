@@ -6,11 +6,11 @@
 //! * the key stretch is a `counted_fold`: the rounds are counted and
 //!   each one is computed twice, so a round that did not happen is seen
 //!   in the data;
-//! * the wipe follows the `StepCounter` loop-trip recipe (expected count
-//!   computed before the loop, one `next()` per round, `verify`
-//!   afterwards), because its body has no result to compare;
+//! * the wipe counts its rounds in a `StepCounter` (one `next()` per
+//!   round, `verify` afterwards), because its body has no result to
+//!   compare;
 //! * the key slot is then read back by a SEPARATE routine, in a loop
-//!   guarded by `counted`: a trip count says nothing about a fault
+//!   counted the same way: a trip count says nothing about a fault
 //!   inside one body, and a routine of its own builds the address of
 //!   the key slot again instead of sharing a (possibly corrupted) one
 //!   with the loop that wrote;
@@ -27,7 +27,7 @@
 
 use glitchshield::consts::*;
 use glitchshield::{
-    FlowSig, GsBool, Reason, Sealed, SecU32, StepCounter, counted, counted_fold, set_glitch_handler,
+    FlowSig, GsBool, Reason, Sealed, SecU32, StepCounter, counted_fold, set_glitch_handler,
 };
 use glitchshield_campaign_firmware::abi::{ACT_WIPED, KEYSLOT_LEN, STRETCH_ROUNDS, stretch_round};
 use glitchshield_campaign_firmware::{
@@ -73,9 +73,12 @@ fn wipe(flow: &mut FlowSig) {
 #[inline(never)]
 fn read_back() -> GsBool {
     let mut residue = 0u8;
-    for i in counted(0..KEYSLOT_LEN, KEYSLOT_LEN as u32) {
+    let mut steps = StepCounter::new();
+    for i in 0..KEYSLOT_LEN {
         residue |= keyslot_read(i);
+        steps.next();
     }
+    steps.verify(KEYSLOT_LEN as u32);
     SecU32::from(residue as u32).is_zero()
 }
 

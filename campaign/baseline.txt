@@ -57,7 +57,7 @@ loop_protected 1 = 0
 loop_protected 2 = 12
 loop_protected 3 = 12
 loop_protected s = 0
-loop_protected z = 0
+loop_protected z = 1
 loop_protected 3+lto = 12
 loop_protected s+lto = 0
 
