@@ -1,10 +1,85 @@
-//! RV32IMC interpreter with fault hooks.
+//! The simulated device and the RV32IMC interpreter, with fault hooks.
 //!
 //! The machine is the simulated device described in the firmware's
 //! `abi.rs`: read-only flash, RAM, and a handful of memory-mapped
-//! registers through which the firmware reports what happened.
+//! registers through which the firmware reports what happened. The device
+//! is the same for both instruction sets; the ARMv6-M Thumb interpreter
+//! is in `thumb.rs`.
 
 use crate::abi::*;
+use crate::thumb;
+
+/// Instruction set of an image, and of the core that runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    /// RV32IMC.
+    Riscv32,
+    /// ARMv6-M (Cortex-M0): Thumb.
+    Thumbv6m,
+}
+
+impl Arch {
+    /// Name on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::Riscv32 => "riscv32",
+            Arch::Thumbv6m => "thumbv6m",
+        }
+    }
+
+    /// The rustc target the firmware is built for.
+    pub fn target(self) -> &'static str {
+        match self {
+            Arch::Riscv32 => "riscv32imc-unknown-none-elf",
+            Arch::Thumbv6m => "thumbv6m-none-eabi",
+        }
+    }
+
+    /// Length in bytes of the instruction whose low 16 bits are `low`.
+    #[inline(always)]
+    pub fn insn_len(self, low: u32) -> u8 {
+        match self {
+            Arch::Riscv32 => insn_len(low),
+            Arch::Thumbv6m => thumb::insn_len(low),
+        }
+    }
+
+    /// Human-readable form of the instruction `raw` at `pc`.
+    pub fn disasm(self, raw: u32, pc: u32) -> String {
+        match self {
+            Arch::Riscv32 => disasm(raw, pc),
+            Arch::Thumbv6m => thumb::disasm(raw, pc),
+        }
+    }
+
+    /// Name of the register `index` of a [`Fault::FlipReg`].
+    pub fn reg_name(self, index: u8) -> &'static str {
+        match self {
+            Arch::Riscv32 => reg_name(index),
+            Arch::Thumbv6m => thumb::reg_name(index),
+        }
+    }
+
+    /// Number of distinct register bit-flips (model d) at one step.
+    pub fn reg_faults(self) -> u64 {
+        match self {
+            // every bit of x1..x31
+            Arch::Riscv32 => 31 * 32,
+            Arch::Thumbv6m => thumb::REG_FAULTS,
+        }
+    }
+
+    /// The `index`-th register bit-flip, `index < self.reg_faults()`.
+    pub fn reg_fault(self, index: u64) -> Fault {
+        match self {
+            Arch::Riscv32 => Fault::FlipReg {
+                reg: 1 + (index / 32) as u8,
+                bit: (index % 32) as u8,
+            },
+            Arch::Thumbv6m => thumb::reg_fault(index),
+        }
+    }
+}
 
 /// Decoded operation. Compressed instructions are expanded to these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,6 +529,10 @@ pub struct Flash {
 /// The volatile state of the device.
 #[derive(Clone)]
 pub struct Machine {
+    /// The core that executes. Like the policy, not part of the state.
+    pub arch: Arch,
+    /// RV32: `x0..x31`. Thumb: `r0..r12`, `sp`, `lr` in 0..=14 and the
+    /// other core registers from index 16 (see `thumb.rs`).
     pub x: [u32; 32],
     pub pc: u32,
     pub ram: Box<[u8]>,
@@ -481,9 +560,10 @@ pub struct Machine {
 }
 
 impl Machine {
-    /// A machine in reset state. `ram` is the initial RAM image.
+    /// An RV32 machine in reset state. `ram` is the initial RAM image.
     pub fn new(entry: u32, ram: &[u8], input: [u8; INPUT_LEN]) -> Self {
         Self {
+            arch: Arch::Riscv32,
             x: [0; 32],
             pc: entry,
             ram: ram.into(),
@@ -533,7 +613,7 @@ impl Machine {
 
     /// Little-endian read of `len` (1, 2 or 4) bytes.
     #[inline(always)]
-    fn load(&self, flash: &Flash, addr: u32, len: u32) -> Result<u32, Stop> {
+    pub(crate) fn load(&self, flash: &Flash, addr: u32, len: u32) -> Result<u32, Stop> {
         if let Some(bytes) = self.mem(flash, addr, len) {
             let mut value = 0;
             for (i, byte) in bytes.iter().enumerate() {
@@ -563,7 +643,7 @@ impl Machine {
     }
 
     #[inline(always)]
-    fn store(&mut self, addr: u32, len: u32, value: u32) -> Result<(), Stop> {
+    pub(crate) fn store(&mut self, addr: u32, len: u32, value: u32) -> Result<(), Stop> {
         let ram_off = addr.wrapping_sub(RAM_BASE);
         if ram_off < RAM_SIZE && RAM_SIZE - ram_off >= len {
             for i in 0..len {
@@ -665,7 +745,7 @@ impl Machine {
     pub fn fetch(&self, flash: &Flash) -> Result<u32, Stop> {
         let fault = Stop::Crash(Crash::Fetch);
         let low = self.load_code(flash, self.pc).ok_or(fault)?;
-        if insn_len(low) == 2 {
+        if self.arch.insn_len(low) == 2 {
             return Ok(low);
         }
         let high = self
@@ -688,16 +768,20 @@ impl Machine {
         fault: Option<Fault>,
         site: &mut Site,
     ) -> Result<(), Stop> {
+        let arch = self.arch;
         self.steps += 1;
-        if let Some(Fault::FlipReg { reg, bit }) = fault
-            && reg != 0
-        {
-            self.x[(reg & 31) as usize] ^= 1 << (bit & 31);
+        if let Some(Fault::FlipReg { reg, bit }) = fault {
+            match arch {
+                Arch::Riscv32 if reg != 0 => self.x[(reg & 31) as usize] ^= 1 << (bit & 31),
+                Arch::Riscv32 => {}
+                Arch::Thumbv6m => self.flip_thumb_reg(reg, bit),
+            }
         }
         let mut raw = self.fetch(flash)?;
         if fault.is_some() {
             *site = Site { pc: self.pc, raw };
         }
+        let insn_len = |low: u32| arch.insn_len(low);
         match fault {
             Some(Fault::Skip) => {
                 self.pc = self.pc.wrapping_add(insn_len(raw) as u32);
@@ -721,7 +805,10 @@ impl Machine {
             }
             _ => {}
         }
-        self.exec(flash, decode(raw))
+        match arch {
+            Arch::Riscv32 => self.exec(flash, decode(raw)),
+            Arch::Thumbv6m => self.exec_thumb(flash, thumb::decode(raw)),
+        }
     }
 
     #[inline(always)]

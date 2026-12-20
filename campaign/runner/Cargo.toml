@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Fault-injection campaign for glitchshield: RV32IMC simulator + fault models"
+description = "Fault-injection campaign for glitchshield: RV32IMC and ARMv6-M Thumb simulators + fault models"
 
 # Standalone on purpose, like the firmware crate. No dependencies.
 [workspace]

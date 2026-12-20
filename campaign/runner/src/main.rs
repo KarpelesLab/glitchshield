@@ -3,10 +3,11 @@
 
 //! Fault-injection campaign for the `glitchshield` crate.
 //!
-//! Builds the victim firmware (`../firmware`) for RV32IMC, runs it in a
-//! small simulator and injects faults into the *compiled machine code*:
-//! skipped instructions, bit-flips in fetched instruction words and in
-//! registers. See `../README.md`.
+//! Builds the victim firmware (`../firmware`) for RV32IMC and, on
+//! request, for ARMv6-M Thumb, runs it in a small simulator and injects
+//! faults into the *compiled machine code*: skipped instructions,
+//! bit-flips in fetched instruction words and in registers. See
+//! `../README.md`.
 
 #[path = "../../firmware/src/abi.rs"]
 #[allow(dead_code)]
@@ -19,6 +20,9 @@ mod scenario;
 mod selftest_algo;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_thumb;
+mod thumb;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -26,11 +30,9 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use campaign::{Combined, Hit, Model, campaign, reference};
-use cpu::{Fault, Goal, Policy, Stop, disasm, reg_name};
+use cpu::{Arch, Fault, Goal, Policy, Stop};
 use elf::Image;
 use scenario::{Role, SCENARIOS, Scenario};
-
-const TARGET: &str = "riscv32imc-unknown-none-elf";
 
 const USAGE: &str = "\
 glitchshield fault-injection campaign
@@ -39,6 +41,9 @@ USAGE: glitchshield-campaign [OPTIONS]
 
   --quick               CI mode: two build configurations, small samples of
                         the large models
+  --arch ARCH           instruction set of the victim: riscv32 (RV32IMC),
+                        thumbv6m (ARMv6-M Thumb, Cortex-M0) or all
+                        [default: riscv32]
   --configs LIST        build configurations, comma separated: an opt-level
                         (0 1 2 3 s z) optionally followed by +lto
                         [default: 0,1,2,3,s,z,3+lto,s+lto; quick: 3,s]
@@ -53,11 +58,21 @@ USAGE: glitchshield-campaign [OPTIONS]
                         fails when one of them gets WORSE than that.
                         Without it, any successful single fault fails the gate
   --write-baseline FILE record the measured numbers in FILE (and pass the gate)
+  --baseline-thumb FILE, --write-baseline-thumb FILE
+                        the same for thumbv6m. A baseline file belongs to one
+                        architecture: --baseline is the file of the --arch
+                        that runs, and of riscv32 with --arch all, where the
+                        thumbv6m file defaults to baseline-thumbv6m.txt next
+                        to it
   --list N              successful fault sites listed per model [default: 30]
   --threads N           worker threads [default: number of CPUs, at most 8]
   --seed N              seed of the sampled models [default: 1]
   --firmware-dir DIR    firmware crate [default: next to the runner]
   --no-symbolize        do not call llvm-addr2line / llvm-symbolizer
+  --trace ELF           debugging: run the image ELF without any fault and
+                        print one line per executed instruction (pc, word,
+                        registers before it), then how the run ended
+  --trace-input HEX     the eight input bytes of --trace [default: all zero]
   -h, --help            this text
 
 Exit status: 0 pass, 1 a gated image lost to a single fault (more often than
@@ -66,6 +81,13 @@ the baseline allows), 2 usage / build / simulator self-test error.
 
 struct Options {
     quick: bool,
+    archs: Vec<Arch>,
+    /// `--arch all`: an architecture whose target is missing is skipped.
+    all_archs: bool,
+    baseline_thumb: Option<PathBuf>,
+    write_baseline_thumb: Option<PathBuf>,
+    trace: Option<PathBuf>,
+    trace_input: [u8; abi::INPUT_LEN],
     configs: Vec<Config>,
     only: Vec<String>,
     reg_samples: u64,
@@ -116,6 +138,12 @@ impl Config {
 
 fn parse_args() -> Result<Options, String> {
     let mut quick = false;
+    let mut archs = vec![Arch::Riscv32];
+    let mut all_archs = false;
+    let mut baseline_thumb = None;
+    let mut write_baseline_thumb = None;
+    let mut trace = None;
+    let mut trace_input = [0; abi::INPUT_LEN];
     let mut configs = None;
     let mut only = Vec::new();
     let mut reg_samples = None;
@@ -137,6 +165,36 @@ fn parse_args() -> Result<Options, String> {
         }
         match arg.as_str() {
             "--quick" => quick = true,
+            "--arch" => {
+                let name = value(&arg)?;
+                all_archs = name == "all";
+                archs = match name.as_str() {
+                    "riscv32" => vec![Arch::Riscv32],
+                    "thumbv6m" => vec![Arch::Thumbv6m],
+                    "all" => vec![Arch::Riscv32, Arch::Thumbv6m],
+                    _ => {
+                        return Err(format!(
+                            "unknown architecture '{name}' (riscv32, thumbv6m or all)"
+                        ));
+                    }
+                };
+            }
+            "--baseline-thumb" => baseline_thumb = Some(value(&arg)?.into()),
+            "--write-baseline-thumb" => write_baseline_thumb = Some(value(&arg)?.into()),
+            "--trace" => trace = Some(value(&arg)?.into()),
+            "--trace-input" => {
+                let text = value(&arg)?;
+                let byte = |i: usize| {
+                    text.get(2 * i..2 * i + 2)
+                        .map(|b| u8::from_str_radix(b, 16))
+                };
+                for (i, slot) in trace_input.iter_mut().enumerate() {
+                    match byte(i) {
+                        Some(Ok(value)) if text.len() == 2 * abi::INPUT_LEN => *slot = value,
+                        _ => return Err(format!("--trace-input: '{text}' is not 16 hex digits")),
+                    }
+                }
+            }
             "--configs" => {
                 let parsed: Result<Vec<_>, _> =
                     value("--configs")?.split(',').map(Config::parse).collect();
@@ -167,6 +225,12 @@ fn parse_args() -> Result<Options, String> {
     };
     Ok(Options {
         quick,
+        archs,
+        all_archs,
+        baseline_thumb,
+        write_baseline_thumb,
+        trace,
+        trace_input,
         configs: match configs {
             Some(configs) => configs,
             None => default_configs
@@ -209,9 +273,14 @@ fn cargo() -> Command {
 
 /// Build every firmware binary in one configuration. The ELF files are
 /// parsed right away: the next configuration overwrites them.
-fn build_firmware(dir: &Path, config: &Config) -> Result<BTreeMap<String, Built>, String> {
+fn build_firmware(
+    dir: &Path,
+    config: &Config,
+    arch: Arch,
+) -> Result<BTreeMap<String, Built>, String> {
+    let target = arch.target();
     let output = cargo()
-        .args(["build", "--release", "--target", TARGET])
+        .args(["build", "--release", "--target", target])
         .arg("--message-format=json")
         .arg("--manifest-path")
         .arg(dir.join("Cargo.toml"))
@@ -225,8 +294,8 @@ fn build_firmware(dir: &Path, config: &Config) -> Result<BTreeMap<String, Built>
         .map_err(|e| format!("cannot run cargo: {e}"))?;
     if !output.status.success() {
         return Err(format!(
-            "building the firmware failed ({}); is the {TARGET} target installed? \
-             (rustup target add {TARGET})",
+            "building the firmware failed ({}); is the {target} target installed? \
+             (rustup target add {target})",
             output.status
         ));
     }
@@ -243,6 +312,9 @@ fn build_firmware(dir: &Path, config: &Config) -> Result<BTreeMap<String, Built>
             .unwrap_or_default();
         let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let image = Image::parse(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+        if image.arch != arch {
+            return Err(format!("{}: not a {target} image", path.display()));
+        }
         built.insert(name, Built { path, image });
     }
     Ok(built)
@@ -263,9 +335,29 @@ fn json_string_field(line: &str, key: &str) -> Option<String> {
     }
 }
 
+fn rustc() -> Command {
+    Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+}
+
+/// Whether the standard library of `target` is installed.
+fn target_installed(target: &str) -> bool {
+    rustc()
+        .args(["--print", "target-libdir", "--target", target])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+        .and_then(|libdir| std::fs::read_dir(libdir).ok())
+        .is_some_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("libcore-"))
+        })
+}
+
 fn rustc_version() -> String {
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    Command::new(rustc)
+    rustc()
         .arg("-V")
         .output()
         .ok()
@@ -281,7 +373,18 @@ fn selftest(image: &Image) -> Result<u64, String> {
         selftest_algo::run(seed, |word| expected.push(word));
         let bytes = seed.to_le_bytes();
         let input = [bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0];
-        let (stop, machine, _) = reference(image, input, Policy::default(), 50_000_000);
+        let (stop, machine, trace) = reference(image, input, Policy::default(), 50_000_000);
+        // ARMv6-M has no divide instruction: the workload must have gone
+        // through the division routines of compiler-builtins.
+        if image.arch == Arch::Thumbv6m
+            && !trace
+                .iter()
+                .any(|site| image.locate(site.pc).contains("div"))
+        {
+            return Err(format!(
+                "seed {seed:#010x}: the run never entered a division routine (__aeabi_uidiv, ...)"
+            ));
+        }
         if stop != Stop::Exit {
             return Err(format!(
                 "seed {seed:#010x}: stopped with {stop:?} at pc {:#x}",
@@ -438,17 +541,17 @@ fn shorten_source(line: &str) -> String {
     format!("{head} at {}", parts[parts.len() - keep..].join("/"))
 }
 
-fn describe_fault(fault: Fault, site: cpu::Site) -> String {
+fn describe_fault(arch: Arch, fault: Fault, site: cpu::Site) -> String {
     match fault {
         Fault::Skip => "skipped".to_string(),
         Fault::FlipInsn(bit) => {
             let mut machine_word = site.raw;
-            if cpu::insn_len(machine_word) == 4 || bit < 16 {
+            if arch.insn_len(machine_word) == 4 || bit < 16 {
                 machine_word ^= 1 << bit;
             }
-            format!("bit {bit} -> {}", disasm(machine_word, site.pc))
+            format!("bit {bit} -> {}", arch.disasm(machine_word, site.pc))
         }
-        Fault::FlipReg { reg, bit } => format!("{} bit {bit}", reg_name(reg)),
+        Fault::FlipReg { reg, bit } => format!("{} bit {bit}", arch.reg_name(reg)),
     }
 }
 
@@ -468,6 +571,7 @@ fn print_hits(
     if combined.total.hits.is_empty() {
         return;
     }
+    let arch = built.image.arch;
     let two_faults = matches!(model, Model::Skip2 | Model::SkipPair);
     let mut groups: BTreeMap<(u32, u32), Vec<&Hit>> = BTreeMap::new();
     let mut needs_both = BTreeSet::new();
@@ -510,6 +614,18 @@ fn print_hits(
             needs_both.len()
         );
     }
+    if model == Model::FlipReg && arch == Arch::Thumbv6m {
+        // sub-model: the four flags of the APSR
+        let is_flag = |hit: &&Hit| matches!(hit.job.inj[0].fault, Fault::FlipReg { reg, .. } if reg as usize == thumb::APSR);
+        let flags: BTreeSet<_> = combined
+            .total
+            .hits
+            .iter()
+            .filter(is_flag)
+            .map(|h| h.job.key())
+            .collect();
+        print!(", {} of them flip a flag of the APSR", flags.len());
+    }
     print!("; {} distinct sites", ordered.len());
     if ordered.len() > options.list {
         print!(", the {} most frequent are listed", options.list);
@@ -547,12 +663,12 @@ fn print_hits(
             println!(
                 "      {:#010x}  {:<8}  {:<34} {}",
                 site.pc,
-                if cpu::insn_len(site.raw) == 2 {
+                if arch.insn_len(site.raw) == 2 {
                     format!("{:04x}", site.raw)
                 } else {
                     format!("{:08x}", site.raw)
                 },
-                disasm(site.raw, site.pc),
+                arch.disasm(site.raw, site.pc),
                 built.image.locate(site.pc),
             );
             for line in sources.get(&site.pc).into_iter().flatten() {
@@ -561,7 +677,7 @@ fn print_hits(
             if injection.fault != Fault::Skip {
                 let mut variants: Vec<String> = hits
                     .iter()
-                    .map(|hit| describe_fault(hit.job.inj[index].fault, hit.sites[index]))
+                    .map(|hit| describe_fault(arch, hit.job.inj[index].fault, hit.sites[index]))
                     .collect();
                 variants.sort();
                 variants.dedup();
@@ -768,9 +884,9 @@ fn run_scenario(
     Ok(())
 }
 
-fn run_config(config: &Config, options: &Options) -> Result<ConfigResult, String> {
+fn run_config(config: &Config, arch: Arch, options: &Options) -> Result<ConfigResult, String> {
     let started = Instant::now();
-    let built = build_firmware(&options.firmware_dir, config)?;
+    let built = build_firmware(&options.firmware_dir, config, arch)?;
 
     println!(
         "\n=== {} =====================================================",
@@ -807,14 +923,27 @@ fn baseline_key(image: &str, config: &Config) -> String {
 
 /// Baseline file: `<image> <configuration> = <count>` lines, `#`
 /// comments.
-fn read_baseline(path: &Path) -> Result<BTreeMap<String, u64>, String> {
+fn read_baseline(path: &Path, arch: Arch) -> Result<BTreeMap<String, u64>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     // The numbers depend on the code the compiler generates.
     let current = rustc_version();
-    let measured = text
+    let header = text
         .lines()
-        .find_map(|line| line.strip_prefix("# Measured with "))
-        .and_then(|rest| rest.split(" for ").next());
+        .find_map(|line| line.strip_prefix("# Measured with "));
+    let measured = header.and_then(|rest| rest.split(" for ").next());
+    // The numbers of one instruction set say nothing about the other.
+    let target = header
+        .and_then(|rest| rest.split(" for ").nth(1))
+        .map(|target| target.trim_end_matches('.'));
+    if let Some(target) = target
+        && target != arch.target()
+    {
+        return Err(format!(
+            "{}: this baseline was measured for {target}, not for {}",
+            path.display(),
+            arch.target()
+        ));
+    }
     if let Some(measured) = measured
         && measured != current
     {
@@ -849,7 +978,8 @@ fn read_baseline(path: &Path) -> Result<BTreeMap<String, u64>, String> {
     Ok(baseline)
 }
 
-fn write_baseline(path: &Path, results: &[ConfigResult]) -> Result<(), String> {
+fn write_baseline(path: &Path, arch: Arch, results: &[ConfigResult]) -> Result<(), String> {
+    let target = arch.target();
     let mut text = format!(
         "# glitchshield campaign baseline.\n\
          # Distinct successful SINGLE faults (model a, one skipped instruction, plus\n\
@@ -858,7 +988,7 @@ fn write_baseline(path: &Path, results: &[ConfigResult]) -> Result<(), String> {
          #   <image> <configuration> = <count>\n\
          # The gate fails when a line is exceeded. A missing line means 0.\n\
          # The goal is to bring every line to 0.\n\
-         # Measured with {} for {TARGET}.\n",
+         # Measured with {} for {target}.\n",
         rustc_version()
     );
     for image in scenario::gated() {
@@ -898,27 +1028,67 @@ fn print_table(title: &str, results: &[ConfigResult], cell: impl Fn(&VictimResul
     }
 }
 
-fn main() -> ExitCode {
-    let options = match parse_args() {
-        Ok(options) => options,
-        Err(message) => {
-            eprintln!("error: {message}\n\n{USAGE}");
-            return ExitCode::from(2);
+/// `--trace`: the fault-free run of one image, one line per instruction.
+fn trace(path: &Path, input: [u8; abi::INPUT_LEN]) -> Result<(), String> {
+    use std::io::Write;
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let image = Image::parse(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut machine = image.boot(input, Policy::default());
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut unused = cpu::Site::default();
+    let registers = match image.arch {
+        Arch::Riscv32 => 1..32,
+        Arch::Thumbv6m => 0..17,
+    };
+    let stop = loop {
+        if machine.steps >= 50_000_000 {
+            break "timeout".to_string();
+        }
+        let raw = machine.fetch(&image.flash).unwrap_or(0);
+        let mut line = format!("{:08x} {raw:08x}", machine.pc);
+        for reg in registers.clone().filter(|reg| *reg != 15) {
+            line.push_str(&format!(" {:08x}", machine.x[reg]));
+        }
+        writeln!(out, "{line}").map_err(|e| e.to_string())?;
+        if let Err(stop) = machine.step(&image.flash, None, &mut unused) {
+            break format!("{stop:?}");
         }
     };
-    if !SCENARIOS.iter().any(|s| selected(s, &options)) || options.configs.is_empty() {
-        eprintln!("error: nothing to run (--only matches no image, or --configs is empty)");
-        return ExitCode::from(2);
-    }
-    if options.write_baseline.is_some() && (options.quick || !options.only.is_empty()) {
-        eprintln!("error: --write-baseline records a full run: no --quick, no --only");
-        return ExitCode::from(2);
-    }
-    let baseline = match options.baseline.as_deref().map(read_baseline) {
+    writeln!(out, "stop {stop} after {} instructions", machine.steps).map_err(|e| e.to_string())?;
+    writeln!(out, "debug {:08x?}", machine.debug).map_err(|e| e.to_string())
+}
+
+/// The whole campaign for one instruction set. Returns the exit status.
+fn run_arch(arch: Arch, options: &Options) -> u8 {
+    let target = arch.target();
+    // `--baseline` is the file of the architecture that runs; with
+    // `--arch all` it is the RV32 one and the Thumb one sits next to it.
+    let alone = options.archs.len() == 1;
+    let (baseline_path, write_path) = match arch {
+        Arch::Riscv32 => (options.baseline.clone(), options.write_baseline.clone()),
+        Arch::Thumbv6m => (
+            options
+                .baseline_thumb
+                .clone()
+                .or_else(|| options.baseline.clone().filter(|_| alone))
+                .or_else(|| {
+                    let sibling = options.baseline.as_ref()?.parent()?;
+                    Some(sibling.join("baseline-thumbv6m.txt"))
+                }),
+            options
+                .write_baseline_thumb
+                .clone()
+                .or_else(|| options.write_baseline.clone().filter(|_| alone)),
+        ),
+    };
+    let baseline = match baseline_path
+        .as_deref()
+        .map(|path| read_baseline(path, arch))
+    {
         Some(Ok(baseline)) => Some(baseline),
         Some(Err(message)) => {
             eprintln!("error: {message}");
-            return ExitCode::from(2);
+            return 2;
         }
         None => None,
     };
@@ -926,7 +1096,7 @@ fn main() -> ExitCode {
     let started = Instant::now();
     println!("glitchshield fault-injection campaign");
     println!(
-        "{} | target {TARGET} | {} mode | {} threads",
+        "{} | target {target} | {} mode | {} threads",
         rustc_version(),
         if options.quick { "quick" } else { "full" },
         options.threads
@@ -934,11 +1104,11 @@ fn main() -> ExitCode {
 
     let mut results = Vec::new();
     for config in &options.configs {
-        match run_config(config, &options) {
+        match run_config(config, arch, options) {
             Ok(result) => results.push(result),
             Err(message) => {
                 eprintln!("error: {message}");
-                return ExitCode::from(2);
+                return 2;
             }
         }
     }
@@ -958,13 +1128,13 @@ fn main() -> ExitCode {
     }
     println!("\n[total: {:.1}s]", started.elapsed().as_secs_f64());
 
-    if let Some(path) = &options.write_baseline {
-        if let Err(message) = write_baseline(path, &results) {
+    if let Some(path) = &write_path {
+        if let Err(message) = write_baseline(path, arch, &results) {
             eprintln!("error: {message}");
-            return ExitCode::from(2);
+            return 2;
         }
         println!("\nGATE: baseline written to {}", path.display());
-        return ExitCode::SUCCESS;
+        return 0;
     }
 
     println!("\nGATE: distinct successful single faults (models a + c) on the gated images");
@@ -1002,9 +1172,71 @@ fn main() -> ExitCode {
     }
     if failed {
         println!("GATE: FAIL");
-        ExitCode::from(1)
+        1
     } else {
         println!("GATE: pass");
-        ExitCode::SUCCESS
+        0
     }
+}
+
+fn main() -> ExitCode {
+    let options = match parse_args() {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("error: {message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(path) = &options.trace {
+        return match trace(path, options.trace_input) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if !SCENARIOS.iter().any(|s| selected(s, &options)) || options.configs.is_empty() {
+        eprintln!("error: nothing to run (--only matches no image, or --configs is empty)");
+        return ExitCode::from(2);
+    }
+    let writes = options.write_baseline.is_some() || options.write_baseline_thumb.is_some();
+    if writes && (options.quick || !options.only.is_empty()) {
+        eprintln!("error: --write-baseline records a full run: no --quick, no --only");
+        return ExitCode::from(2);
+    }
+
+    let mut status = 0;
+    for (index, arch) in options.archs.iter().enumerate() {
+        // The RV32 target is not looked for: without it the firmware
+        // build fails and says so, as it always did.
+        if *arch == Arch::Thumbv6m && !target_installed(arch.target()) {
+            let target = arch.target();
+            if options.all_archs {
+                println!(
+                    "\nNOTICE: {} SKIPPED: the {target} target is not installed \
+                     (rustup target add {target})",
+                    arch.name()
+                );
+                continue;
+            }
+            eprintln!(
+                "error: the {target} target is not installed: --arch {} needs it \
+                 (rustup target add {target})",
+                arch.name()
+            );
+            return ExitCode::from(2);
+        }
+        if index > 0 {
+            println!(
+                "\n################ architecture: {} ################\n",
+                arch.name()
+            );
+        }
+        match run_arch(*arch, &options) {
+            2 => return ExitCode::from(2),
+            code => status = status.max(code),
+        }
+    }
+    ExitCode::from(status)
 }

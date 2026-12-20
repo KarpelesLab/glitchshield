@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::BTreeSet;
 
 use crate::abi::INPUT_LEN;
-use crate::cpu::{Fault, Goal, Machine, Policy, Site, Stop, insn_len};
+use crate::cpu::{Arch, Fault, Goal, Machine, Policy, Site, Stop};
 use crate::elf::Image;
 
 /// A fault at a given point of the run. `step` counts executed
@@ -104,19 +104,19 @@ impl Model {
     }
 
     /// Number of trials of the exhaustive campaign over `n` steps.
-    fn exhaustive_len(self, trace: &[Site]) -> u64 {
+    fn exhaustive_len(self, arch: Arch, trace: &[Site]) -> u64 {
         let n = trace.len() as u64;
         match self {
             Model::Skip1 => n,
             Model::Skip2 => n.saturating_sub(1),
-            Model::FlipInsn => trace.iter().map(|s| 8 * insn_len(s.raw) as u64).sum(),
-            Model::FlipReg => n * 31 * 32,
+            Model::FlipInsn => trace.iter().map(|s| 8 * arch.insn_len(s.raw) as u64).sum(),
+            Model::FlipReg => n * arch.reg_faults(),
             Model::SkipPair => n.saturating_sub(2) * n.saturating_sub(1) / 2,
         }
     }
 
     /// All the trials whose first fault is at step `i`.
-    fn exhaustive_at(self, i: usize, trace: &[Site], out: &mut Vec<Job>) {
+    fn exhaustive_at(self, arch: Arch, i: usize, trace: &[Site], out: &mut Vec<Job>) {
         let n = trace.len();
         let step = i as u64;
         match self {
@@ -136,15 +136,13 @@ impl Model {
                 }
             }
             Model::FlipInsn => {
-                for bit in 0..8 * insn_len(trace[i].raw) {
+                for bit in 0..8 * arch.insn_len(trace[i].raw) {
                     out.push(Job::one(step, Fault::FlipInsn(bit)));
                 }
             }
             Model::FlipReg => {
-                for reg in 1..32 {
-                    for bit in 0..32 {
-                        out.push(Job::one(step, Fault::FlipReg { reg, bit }));
-                    }
+                for index in 0..arch.reg_faults() {
+                    out.push(Job::one(step, arch.reg_fault(index)));
                 }
             }
             Model::SkipPair => {
@@ -165,16 +163,20 @@ impl Model {
     }
 
     /// One random trial (sampled campaigns).
-    fn random(self, trace: &[Site], rng: &mut Rng) -> Job {
+    fn random(self, arch: Arch, trace: &[Site], rng: &mut Rng) -> Job {
         let n = trace.len() as u64;
         match self {
-            Model::FlipReg => Job::one(
+            Model::FlipReg if arch == Arch::Riscv32 => Job::one(
                 rng.below(n),
                 Fault::FlipReg {
                     reg: 1 + rng.below(31) as u8,
                     bit: rng.below(32) as u8,
                 },
             ),
+            Model::FlipReg => {
+                let step = rng.below(n);
+                Job::one(step, arch.reg_fault(rng.below(arch.reg_faults())))
+            }
             Model::SkipPair => {
                 // uniform over { i, j : i + 2 <= j < n }
                 let (i, j) = loop {
@@ -434,13 +436,14 @@ pub fn campaign(
 
     // Sampled campaigns: draw the trials up front, bucketed by the step
     // of their first fault.
-    let sampled = model.exhaustive_len(trace) > budget;
+    let arch = image.arch;
+    let sampled = model.exhaustive_len(arch, trace) > budget;
     let mut buckets: Vec<Vec<Job>> = Vec::new();
     if sampled {
         buckets.resize(n, Vec::new());
         let mut rng = Rng::new(seed ^ (model as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         for _ in 0..budget {
-            let job = model.random(trace, &mut rng);
+            let job = model.random(arch, trace, &mut rng);
             buckets[job.inj[0].step as usize].push(job);
         }
     }
@@ -471,7 +474,7 @@ pub fn campaign(
                         if sampled {
                             jobs.extend_from_slice(&buckets[i]);
                         } else {
-                            model.exhaustive_at(i, trace, &mut jobs);
+                            model.exhaustive_at(arch, i, trace, &mut jobs);
                         }
                         if jobs.is_empty() {
                             continue;

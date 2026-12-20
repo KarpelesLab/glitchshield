@@ -2,7 +2,7 @@
 //! function symbols, nothing else.
 
 use crate::abi::*;
-use crate::cpu::{Flash, Machine, Policy};
+use crate::cpu::{Arch, Flash, Machine, Policy};
 
 /// A function symbol.
 #[derive(Clone, Debug)]
@@ -14,7 +14,13 @@ pub struct Symbol {
 
 /// A firmware image ready to run.
 pub struct Image {
+    /// Instruction set, from the ELF header.
+    pub arch: Arch,
+    /// Address of the first instruction executed after reset.
     pub entry: u32,
+    /// Stack pointer at reset. ARMv6-M only: the core loads it from the
+    /// vector table. The RV32 startup code sets it itself.
+    pub reset_sp: u32,
     pub flash: Flash,
     /// Initial RAM content.
     pub ram: Vec<u8>,
@@ -38,7 +44,7 @@ fn slice(data: &[u8], off: u32, len: u32) -> Result<&[u8], String> {
 }
 
 impl Image {
-    /// Parse an RV32 executable.
+    /// Parse an RV32 or an ARMv6-M executable.
     pub fn parse(data: &[u8]) -> Result<Self, String> {
         if data.len() < 52 || &data[..4] != b"\x7fELF" {
             return Err("not an ELF file".into());
@@ -46,10 +52,12 @@ impl Image {
         if data[4] != 1 || data[5] != 1 {
             return Err("not a 32-bit little-endian ELF".into());
         }
-        if u16_at(data, 18)? != 243 {
-            return Err("not a RISC-V ELF".into());
-        }
-        let entry = u32_at(data, 24)?;
+        let arch = match u16_at(data, 18)? {
+            243 => Arch::Riscv32,
+            40 => Arch::Thumbv6m,
+            _ => return Err("neither a RISC-V nor an ARM ELF".into()),
+        };
+        let mut entry = u32_at(data, 24)?;
         let phoff = u32_at(data, 28)? as usize;
         let shoff = u32_at(data, 32)? as usize;
         let phentsize = u16_at(data, 42)? as usize;
@@ -104,8 +112,11 @@ impl Image {
                 let name_off = u32_at(sym, 0)? as usize;
                 let name = strtab.get(name_off..).unwrap_or(&[]);
                 let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                // bit 0 of the address of a Thumb function is the Thumb
+                // bit, not part of the address
+                let thumb_bit = (arch == Arch::Thumbv6m) as u32;
                 symbols.push(Symbol {
-                    addr: u32_at(sym, 4)?,
+                    addr: u32_at(sym, 4)? & !thumb_bit,
                     size,
                     name: demangle(&String::from_utf8_lossy(&name[..end])),
                 });
@@ -113,8 +124,25 @@ impl Image {
         }
         symbols.sort_by_key(|s| s.addr);
 
+        // ARMv6-M reset: the core loads SP and PC from the first two
+        // words of the vector table, at the start of the flash.
+        let mut reset_sp = 0;
+        if arch == Arch::Thumbv6m {
+            reset_sp = u32_at(&flash, 0)?;
+            let reset_pc = u32_at(&flash, 4)?;
+            if reset_pc != entry || reset_pc & 1 == 0 {
+                return Err(format!(
+                    "the reset vector ({reset_pc:#x}) is not the ELF entry point \
+                     ({entry:#x}) with the Thumb bit set"
+                ));
+            }
+            entry = reset_pc & !1;
+        }
+
         Ok(Self {
+            arch,
             entry,
+            reset_sp,
             flash: Flash { bytes: flash },
             ram,
             symbols,
@@ -124,7 +152,10 @@ impl Image {
     /// A machine at the reset vector with `input` on the input registers
     /// and `policy` deciding what an attack success is.
     pub fn boot(&self, input: [u8; INPUT_LEN], policy: Policy) -> Machine {
-        let mut machine = Machine::new(self.entry, &self.ram, input);
+        let mut machine = match self.arch {
+            Arch::Riscv32 => Machine::new(self.entry, &self.ram, input),
+            Arch::Thumbv6m => Machine::new_thumb(self.reset_sp, self.entry, &self.ram, input),
+        };
         machine.policy = policy;
         machine
     }
