@@ -19,8 +19,8 @@
 
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
-    FlowSig, GsBool, Reason, Sealed, SecBytes, SecState, SecU32, SecU64, StepCounter, counted_fold,
-    ct, gs_enum, gs_if,
+    FlowSig, GsBool, Sealed, SecBytes, SecState, SecU32, SecU64, StepCounter, counted_fold, ct,
+    gs_enum, gs_if,
 };
 
 gs_enum! {
@@ -85,23 +85,8 @@ pub extern "C" fn gs_probe_bool_from_compare(a: u32, b: u32) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_bool_assert_true_with(b: u32) {
-    GsBool::from_raw(b).assert_true_with(Reason::Step);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_bool_assert_false_with(b: u32) {
-    GsBool::from_raw(b).assert_false_with(Reason::Step);
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_bool_is_true(b: u32) -> bool {
     GsBool::from_raw(b).is_true()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_bool_is_false(b: u32) -> bool {
-    GsBool::from_raw(b).is_false()
 }
 
 #[unsafe(no_mangle)]
@@ -121,27 +106,17 @@ pub extern "C" fn gs_probe_bool_assert_false(b: u32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_bool_not(b: u32) -> u32 {
-    GsBool::from_raw(b).not().to_raw()
+    (!GsBool::from_raw(b)).to_raw()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_bool_and(a: u32, b: u32) -> u32 {
-    GsBool::from_raw(a).and(GsBool::from_raw(b)).to_raw()
+    (GsBool::from_raw(a) & GsBool::from_raw(b)).to_raw()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_bool_or(a: u32, b: u32) -> u32 {
-    GsBool::from_raw(a).or(GsBool::from_raw(b)).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_bool_xor(a: u32, b: u32) -> u32 {
-    GsBool::from_raw(a).xor(GsBool::from_raw(b)).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_bool_equals(a: u32, b: u32) -> u32 {
-    GsBool::from_raw(a).equals(GsBool::from_raw(b)).to_raw()
+    (GsBool::from_raw(a) | GsBool::from_raw(b)).to_raw()
 }
 
 // ---------------------------------------------------------------- SecU32

@@ -30,6 +30,7 @@
 //!   the signature with [`FlowSig::unseal`].
 //!
 //! [`CallStack`]: #
+//! [`GsBool::equals`]: #
 //! [`Jitter`]: #
 //! [`range_check`]: #
 //! [`SecU8`]: #

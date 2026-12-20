@@ -202,7 +202,7 @@ impl<E: SecEnum> SecState<E> {
     pub fn verify(&self) {
         let mut valid = GsBool::FALSE;
         for v in E::VARIANTS {
-            valid = valid.or(self.code.eq(v.code()));
+            valid = valid.either(self.code.eq(v.code()));
         }
         assert_bool(valid, Reason::State);
     }
@@ -223,7 +223,7 @@ impl<E: SecEnum> SecState<E> {
     pub fn is_any(&self, states: &[E]) -> GsBool {
         let mut found = GsBool::FALSE;
         for s in states {
-            found = found.or(self.code.eq(s.code()));
+            found = found.either(self.code.eq(s.code()));
         }
         found
     }

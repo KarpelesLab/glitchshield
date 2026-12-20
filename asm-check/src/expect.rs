@@ -238,18 +238,7 @@ pub const TABLE: &[Row] = &[
         &[Guards(1), Consts(&[FALSE])],
         "as assert_true, with FALSE and !FALSE",
     ),
-    row(
-        "gs_probe_bool_assert_true_with",
-        &[Guards(1), Consts(&[TRUE])],
-        "assert_true with another reason code",
-    ),
-    row(
-        "gs_probe_bool_assert_false_with",
-        &[Guards(1), Consts(&[FALSE])],
-        "assert_false with another reason code",
-    ),
     row("gs_probe_bool_is_true", &[Guards(2)], ""),
-    row("gs_probe_bool_is_false", &[Guards(2)], ""),
     row(
         "gs_probe_bool_from_bool",
         &[DECISION, BranchFree, NoSelectBranch, MaxCondBranches(0)],
@@ -270,16 +259,6 @@ pub const TABLE: &[Row] = &[
     row(
         "gs_probe_bool_or",
         &[Guards(1), Consts(&[TRUE, !TRUE]), BranchFree],
-        "",
-    ),
-    row(
-        "gs_probe_bool_xor",
-        &[Guards(3), Consts(&[TRUE, FALSE, !FALSE]), BranchFree],
-        "",
-    ),
-    row(
-        "gs_probe_bool_equals",
-        &[Guards(3), Consts(&[TRUE, FALSE, !TRUE]), BranchFree],
         "",
     ),
     // ------------------------------------------------------------ SecU32

@@ -12,7 +12,7 @@ use crate::volatile::{Volatile, barrier};
 ///
 /// // Preferred: a hardened condition (`GsBool`), never a plain `bool`.
 /// let tries = SecU32::new(2);
-/// let allowed = gs_if!((tries.eq(3).not()) { true } else { false });
+/// let allowed = gs_if!((!tries.eq(3)) { true } else { false });
 /// assert!(allowed);
 ///
 /// // Plain `bool` condition.

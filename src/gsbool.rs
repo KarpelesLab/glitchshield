@@ -55,27 +55,24 @@ pub(crate) fn mask_nonzero(x: u32) -> u32 {
 /// This is deliberately a newtype over `u32` and not a Rust `enum`: a
 /// corrupted value must be representable so that it can be caught.
 ///
-/// The logical operations ([`not`](Self::not), [`and`](Self::and),
-/// [`or`](Self::or), also available as `!a`, `a & b`, `a | b`) are
+/// The logical operations (`!a`, `a & b`, `a | b`) are
 /// bitwise constructions on the encodings, computed in two domains. They
 /// do not look for an invalid operand ([`UNKNOWN`](Self::UNKNOWN), a
 /// corrupted word): they carry it into their result, which is then no
 /// encoding either, unless the other operand decides alone (`FALSE & x`,
 /// `TRUE | x`). It is refused where the result is used: by the gates and
-/// exits below, and by [`verify`](Self::verify). [`xor`](Self::xor) and
-/// [`equals`](Self::equals), which only see the difference of their
-/// operands, validate them ([`Reason::Bool`]).
+/// exits below, and by [`verify`](Self::verify).
 ///
 /// # Acting on a `GsBool`
 ///
 /// Stay in the hardened domain as long as possible, and leave it through
 /// one of the dual-checked exits:
 ///
-/// * combine decisions with `&`, `|`, `!`, `^`, [`equals`](Self::equals),
-///   or accumulate them in a latch with `&=` / `|=`;
+/// * combine decisions with `&`, `|`, `!`, or accumulate them in a
+///   latch with `&=` / `|=`;
 /// * gate with [`assert_true`](Self::assert_true) /
-///   [`assert_false`](Self::assert_false) (or the `*_with` variants to
-///   choose the reason code), which only return on the expected value;
+///   [`assert_false`](Self::assert_false), which only return on the
+///   expected value;
 /// * branch with `gs_if!((flag) { .. } else { .. })`: the macro
 ///   evaluates the condition twice and checks the second evaluation in
 ///   the arm that was taken;
@@ -87,10 +84,10 @@ pub(crate) fn mask_nonzero(x: u32) -> u32 {
 /// **Footguns.** `==` / `!=` on `GsBool` (from `PartialEq`) are plain,
 /// single, non-redundant comparisons of the raw words, which do not
 /// validate their operands: fine for tests and logging, never for a
-/// security decision (use [`equals`](Self::equals) or the gates above).
-/// Likewise the `bool` returned by [`is_true`](Self::is_true) /
-/// [`is_false`](Self::is_false) is an ordinary one-bit value again: only
-/// feed it to [`gs_if!`](crate::gs_if), never to a bare `if`.
+/// security decision (use the gates above). Likewise the `bool`
+/// returned by [`is_true`](Self::is_true) is an ordinary one-bit value
+/// again: only feed it to [`gs_if!`](crate::gs_if), never to a bare
+/// `if`.
 ///
 /// ```
 /// use glitchshield::{GsBool, SecU32, gs_if};
@@ -102,7 +99,7 @@ pub(crate) fn mask_nonzero(x: u32) -> u32 {
 /// ok &= len.le(&max);
 /// ok &= !len.eq(0);
 ///
-/// let granted = gs_if!((ok.is_true()) { 1 } else { 0 });
+/// let granted = gs_if!((ok) { 1 } else { 0 });
 /// assert_eq!(granted, 1);
 /// ok.assert_true(); // final hardened verdict
 /// ```
@@ -184,9 +181,8 @@ impl GsBool {
         barrier();
     }
 
-    /// Hardened logical NOT.
-    #[allow(clippy::should_implement_trait)] // `ops::Not` is implemented too
-    pub fn not(self) -> Self {
+    /// Hardened logical NOT (`!`).
+    fn negate(self) -> Self {
         let c = Volatile::new(self.0);
         // No decision at all: XOR with the difference of the two
         // encodings swaps them (and keeps an invalid word invalid).
@@ -199,8 +195,8 @@ impl GsBool {
         finish(&r, &nr)
     }
 
-    /// Hardened logical AND.
-    pub fn and(self, other: Self) -> Self {
+    /// Hardened logical AND (`&`).
+    fn both(self, other: Self) -> Self {
         let ca = Volatile::new(self.0);
         let cb = Volatile::new(other.0);
         // Bitwise on the encodings, no decision: where the encodings
@@ -218,8 +214,8 @@ impl GsBool {
         finish(&r, &nr)
     }
 
-    /// Hardened logical OR.
-    pub fn or(self, other: Self) -> Self {
+    /// Hardened logical OR (`|`).
+    pub(crate) fn either(self, other: Self) -> Self {
         let ca = Volatile::new(self.0);
         let cb = Volatile::new(other.0);
         // Same construction as `and`, with the roles of the encodings
@@ -235,54 +231,6 @@ impl GsBool {
         finish(&r, &nr)
     }
 
-    /// Hardened logical XOR: `TRUE` when the operands differ.
-    pub fn xor(self, other: Self) -> Self {
-        let ca = Volatile::new(self.0);
-        let cb = Volatile::new(other.0);
-        // Computed from the difference of the operands only: two equal
-        // words that are no encoding would be "equal". Refused here.
-        self.verify();
-        other.verify();
-        // `a ^ b` is 0 for equal operands and DELTA for different ones:
-        // adding it to FALSE gives the result without a decision.
-        let r = Volatile::new(FALSE ^ (ca.get() ^ cb.get()));
-        barrier();
-        let na = Volatile::new(!ca.get());
-        let nb = Volatile::new(!cb.get());
-        barrier();
-        // complement domain: `!a ^ !b` is the same difference, applied
-        // to the complemented encoding
-        let nr = Volatile::new(!FALSE ^ (na.get() ^ nb.get()));
-        finish(&r, &nr)
-    }
-
-    /// Hardened equality of two hardened booleans: `TRUE` when both are
-    /// `TRUE` or both are `FALSE`. Unlike `==`, both operands are
-    /// validated ([`Reason::Bool`] on [`UNKNOWN`](Self::UNKNOWN) or a
-    /// corrupted value) and the decision is computed in both domains.
-    ///
-    /// ```
-    /// use glitchshield::GsBool;
-    ///
-    /// GsBool::TRUE.equals(GsBool::TRUE).assert_true();
-    /// GsBool::FALSE.equals(GsBool::TRUE).assert_false();
-    /// ```
-    pub fn equals(self, other: Self) -> Self {
-        let ca = Volatile::new(self.0);
-        let cb = Volatile::new(other.0);
-        // Computed from the difference of the operands only: two equal
-        // words that are no encoding would be "equal". Refused here.
-        self.verify();
-        other.verify();
-        let r = Volatile::new(TRUE ^ (ca.get() ^ cb.get()));
-        barrier();
-        let na = Volatile::new(!ca.get());
-        let nb = Volatile::new(!cb.get());
-        barrier();
-        let nr = Volatile::new(!TRUE ^ (na.get() ^ nb.get()));
-        finish(&r, &nr)
-    }
-
     /// Hardened gate: returns only if `self` is `TRUE` (dual-checked),
     /// else calls the handler with [`Reason::Branch`].
     pub fn assert_true(self) {
@@ -293,56 +241,6 @@ impl GsBool {
     /// else calls the handler with [`Reason::Branch`].
     pub fn assert_false(self) {
         assert_not_bool(self, Reason::Branch);
-    }
-
-    /// [`assert_true`](Self::assert_true) with a caller-chosen reason
-    /// code, e.g. `Reason::Step` for a custom sequence check.
-    ///
-    /// ```
-    /// use glitchshield::{GsBool, Reason};
-    ///
-    /// GsBool::TRUE.assert_true_with(Reason::Step);
-    /// ```
-    pub fn assert_true_with(self, reason: Reason) {
-        assert_bool(self, reason);
-    }
-
-    /// [`assert_false`](Self::assert_false) with a caller-chosen reason
-    /// code.
-    ///
-    /// ```
-    /// use glitchshield::{GsBool, Reason};
-    ///
-    /// GsBool::FALSE.assert_false_with(Reason::Switch);
-    /// ```
-    pub fn assert_false_with(self, reason: Reason) {
-        assert_not_bool(self, reason);
-    }
-
-    /// Decode to a plain `bool` (`true` for `FALSE`), after validation
-    /// and with a complement-domain cross-check of the decision. Same
-    /// caveat as [`is_true`](Self::is_true): only use the result as a
-    /// [`gs_if!`](crate::gs_if) condition.
-    ///
-    /// ```
-    /// use glitchshield::{GsBool, gs_if};
-    ///
-    /// let denied = GsBool::FALSE;
-    /// let n = gs_if!((denied.is_false()) { 1 } else { 2 });
-    /// assert_eq!(n, 1);
-    /// ```
-    #[must_use]
-    pub fn is_false(self) -> bool {
-        let c = Volatile::new(self.0);
-        self.verify();
-        let r = c.get() == FALSE;
-        barrier();
-        let nc = Volatile::new(!c.get());
-        barrier();
-        if r != (nc.get() == !FALSE) {
-            glitch_trigger(Reason::Bool);
-        }
-        r
     }
 
     /// Decode to a plain `bool`, after validation and with a
@@ -563,48 +461,35 @@ impl From<bool> for GsBool {
 impl ops::Not for GsBool {
     type Output = Self;
     fn not(self) -> Self {
-        GsBool::not(self)
+        self.negate()
     }
 }
 
 impl ops::BitAnd for GsBool {
     type Output = Self;
     fn bitand(self, rhs: Self) -> Self {
-        self.and(rhs)
+        self.both(rhs)
     }
 }
 
 impl ops::BitOr for GsBool {
     type Output = Self;
     fn bitor(self, rhs: Self) -> Self {
-        self.or(rhs)
-    }
-}
-
-impl ops::BitXor for GsBool {
-    type Output = Self;
-    fn bitxor(self, rhs: Self) -> Self {
-        self.xor(rhs)
+        self.either(rhs)
     }
 }
 
 impl ops::BitAndAssign for GsBool {
     /// Latch: `ok &= check()` stays `TRUE` only while every check passes.
     fn bitand_assign(&mut self, rhs: Self) {
-        *self = self.and(rhs);
+        *self = self.both(rhs);
     }
 }
 
 impl ops::BitOrAssign for GsBool {
     /// Latch: `seen |= check()` becomes `TRUE` once any check passes.
     fn bitor_assign(&mut self, rhs: Self) {
-        *self = self.or(rhs);
-    }
-}
-
-impl ops::BitXorAssign for GsBool {
-    fn bitxor_assign(&mut self, rhs: Self) {
-        *self = self.xor(rhs);
+        *self = self.either(rhs);
     }
 }
 
@@ -632,7 +517,7 @@ mod tests {
         panic_on_glitch();
         T.verify();
         F.verify();
-        assert_eq!(T.not(), F);
+        assert_eq!(!T, F);
         assert_eq!(!F, T);
         assert_eq!([T & T, T & F, F & T, F & F], [T, F, F, F]);
         assert_eq!([T | T, T | F, F | T, F | F], [T, T, T, F]);
@@ -640,15 +525,6 @@ mod tests {
         F.assert_false();
         assert!(T.is_true());
         assert!(!F.is_true());
-        assert!(F.is_false());
-        assert!(!T.is_false());
-        assert_eq!([T ^ T, T ^ F, F ^ T, F ^ F], [F, T, T, F]);
-        assert_eq!(
-            [T.equals(T), T.equals(F), F.equals(T), F.equals(F)],
-            [T, F, F, T]
-        );
-        T.assert_true_with(Reason::Step);
-        F.assert_false_with(Reason::Step);
 
         let mut latch = T;
         latch &= T;
@@ -661,8 +537,6 @@ mod tests {
         latch |= T;
         latch |= F;
         assert_eq!(latch, T);
-        latch ^= T;
-        assert_eq!(latch, F);
         assert_eq!(GsBool::from(true), T);
         assert_eq!(GsBool::from(false), F);
         assert_eq!(encode_bool_complement(true), !TRUE);
@@ -815,48 +689,12 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "glitch: Bool")]
-    fn equals_unknown() {
-        panic_on_glitch();
-        // `==` would say "equal"; the hardened comparison refuses.
-        let _ = GsBool::UNKNOWN.equals(GsBool::UNKNOWN);
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Bool")]
-    fn xor_corrupted() {
-        panic_on_glitch();
-        let _ = T ^ GsBool::from_raw(FALSE ^ 0x8000_0000);
-    }
-
-    #[test]
     #[should_panic(expected = "glitch: Branch")]
     fn latch_unknown() {
         panic_on_glitch();
         let mut latch = GsBool::default();
         latch &= T;
         latch.assert_true();
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Bool")]
-    fn is_false_on_invalid() {
-        panic_on_glitch();
-        let _ = GsBool::from_raw(0).is_false();
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Step")]
-    fn assert_true_with_reason() {
-        panic_on_glitch();
-        F.assert_true_with(Reason::Step);
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Switch")]
-    fn assert_false_with_reason() {
-        panic_on_glitch();
-        T.assert_false_with(Reason::Switch);
     }
 
     #[test]

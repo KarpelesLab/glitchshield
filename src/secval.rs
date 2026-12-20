@@ -831,7 +831,7 @@ mod tests {
                     // caught by the comparison with the expected value
                     a.0.set($name::new(!0x5A).0.get());
                     a.verify();
-                    a.eq(0x5A).assert_true_with(Reason::SecVal);
+                    crate::gsbool::assert_bool(a.eq(0x5A), Reason::SecVal);
                 }
 
                 #[test]
