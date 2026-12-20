@@ -206,14 +206,6 @@ fn evaluate(check: &Check, arch: Arch, m: &Metrics) -> Result<(), String> {
         Check::Loads(min) => at_least("words loaded from memory", m.loads, min),
         Check::Stores(min) => at_least("words stored to memory", m.stores, min),
         Check::OrderedCompares(min) => at_least("ordering comparisons", m.ordered_compares, min),
-        Check::GuardForms(min) => at_least(
-            &format!(
-                "distinct guard shapes ({})",
-                m.guard_forms.iter().cloned().collect::<Vec<_>>().join(" ")
-            ),
-            m.guard_forms.len() as u32,
-            min,
-        ),
         Check::IndirectCalls(min) => at_least("indirect calls", m.indirect_calls, min),
         Check::CondBranches(min) => at_least("conditional branches", m.cond_branches, min),
         Check::SelfLoops(min) => at_least("containment loops", m.self_loops, min),

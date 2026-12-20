@@ -268,7 +268,7 @@ impl Listing {
             .filter(|(name, _)| is_outlined(name))
             .map(|(name, lines)| (name.as_str(), lines.as_slice()))
             .collect();
-        let functions = collected
+        let mut functions: BTreeMap<String, Metrics> = collected
             .iter()
             .map(|(name, lines)| {
                 let mut metrics = analyze(arch, lines);
@@ -277,6 +277,19 @@ impl Listing {
                 (name.clone(), metrics)
             })
             .collect();
+        // Functions that the compiler merged with an identical one are
+        // emitted as an alias (`name = other`): same code, same measures.
+        for line in text.lines() {
+            let Some((alias, target)) = line.trim().split_once(" = ") else {
+                continue;
+            };
+            if function_syms.contains(alias)
+                && !functions.contains_key(alias)
+                && let Some(metrics) = functions.get(target.trim()).cloned()
+            {
+                functions.insert(alias.to_string(), metrics);
+            }
+        }
         Self { functions }
     }
 
@@ -415,6 +428,8 @@ fn expand_outlined(
             continue;
         };
         let mut body = expand_outlined(arch, body, outlined, depth + 1);
+        // labels of the body would be defined once per call site
+        body.retain(|l| !matches!(l, Line::Label(_)));
         // the outlined function ends with its return, or with a tail call
         // that was an ordinary call in the original code
         let leaves = |insn: &Insn| match classify(arch, insn) {
@@ -437,8 +452,7 @@ fn expand_outlined(
                 }));
             }
         }
-        // labels of the body would be defined once per call site
-        out.extend(body.into_iter().filter(|l| !matches!(l, Line::Label(_))));
+        out.extend(body);
         if tail {
             // a tail call to an outlined function: its return is ours
             out.push(Line::Insn(Insn {

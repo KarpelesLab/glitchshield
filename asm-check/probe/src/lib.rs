@@ -314,11 +314,6 @@ pub extern "C" fn gs_probe_secu32dual_eq_plain(v: &SecU32Dual, plain: u32) -> u3
 // -------------------------------------------------------------------- ct
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_ct_eq_distinct(candidate: &[u8], reference: &[u8]) -> u32 {
-    ct::eq_distinct(candidate, reference).to_raw()
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_ct_select_u64(cond: u32, if_true: u64, if_false: u64) -> u64 {
     ct::select_u64(GsBool::from_raw(cond), if_true, if_false)
 }
@@ -351,16 +346,6 @@ pub extern "C" fn gs_probe_ct_select_bytes(cond: u32, out: &mut [u8], t: &[u8], 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_ct_cond_copy(cond: u32, dst: &mut [u8], src: &[u8]) {
     ct::cond_copy(GsBool::from_raw(cond), dst, src);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_ct_refu32_eq(reference: &ct::RefU32, candidate: u32) -> u32 {
-    reference.eq(candidate).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_ct_refbytes_eq(reference: &ct::RefBytes<16>, candidate: &[u8]) -> u32 {
-    reference.eq(candidate).to_raw()
 }
 
 // ------------------------------------------------------------------ flow
@@ -488,8 +473,8 @@ fn probe_round(x: u32) -> u32 {
 
 /// Every round is computed twice, from two copies of the state.
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_counted_fold(rounds: u32, init: u32) -> u32 {
-    counted_fold(rounds, init, |_, x| probe_round(x))
+pub extern "C" fn gs_probe_counted_fold(init: u32) -> u32 {
+    counted_fold::<12, _>(init, |_, x| probe_round(x))
 }
 
 #[unsafe(no_mangle)]
@@ -668,7 +653,7 @@ pub extern "C" fn gs_probe_secbytes_eq(reference: &SecBytes<8>, candidate: &SecB
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secbytes_eq_bytes(reference: &SecBytes<8>, candidate: &[u8; 8]) -> u32 {
+pub extern "C" fn gs_probe_secbytes_eq_bytes(reference: &SecBytes<8>, candidate: &[u8]) -> u32 {
     reference.eq_bytes(candidate).to_raw()
 }
 
