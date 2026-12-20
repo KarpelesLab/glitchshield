@@ -6,8 +6,9 @@
 //! handler ([`Reason::SecVal`]) at the next access. The storage is
 //! volatile, so the checks are never optimized away.
 //!
-//! The same API exists at five widths: [`SecU8`], [`SecU16`], [`SecU32`],
-//! [`SecU64`] and [`SecUsize`].
+//! The same API exists at three widths: [`SecU32`], [`SecU64`] and
+//! [`SecUsize`]. A narrower value (a byte, a 16-bit field) goes in a
+//! [`SecU32`].
 //!
 //! The two halves are two domains, and every operation works in both:
 //! what is computed from the value half never meets what is computed
@@ -695,20 +696,6 @@ macro_rules! secure_value {
 }
 
 secure_value!(
-    /// Integrity-protected `u8`, stored as `value | !value << 8` in a `u16`.
-    SecU8,
-    u8,
-    u16,
-    u64
-);
-secure_value!(
-    /// Integrity-protected `u16`, stored as `value | !value << 16` in a `u32`.
-    SecU16,
-    u16,
-    u32,
-    u64
-);
-secure_value!(
     /// Integrity-protected `u32`, stored as `value | !value << 32` in a `u64`.
     ///
     /// ```
@@ -1074,8 +1061,6 @@ mod tests {
         };
     }
 
-    width_tests!(w8, SecU8, u8);
-    width_tests!(w16, SecU16, u16);
     width_tests!(w32, SecU32, u32);
     width_tests!(w64, SecU64, u64);
     width_tests!(wsize, SecUsize, usize);
