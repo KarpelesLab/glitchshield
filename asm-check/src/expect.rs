@@ -804,6 +804,12 @@ pub const TABLE: &[Row] = &[
         &[Guards(6), Loads(19), Stores(5)],
         "get + set",
     ),
+    // ------------------------------------------------------------ jitter
+    row(
+        "gs_probe_jitter_delay",
+        &[IndirectCalls(1), Loads(5), Stores(3), CondBranches(2)],
+        "not a check: generator state read and written back, the entropy hook (the one indirect call, behind its `Option` test), then a countdown in a volatile slot (the loop branch). Here so that the busy loop is seen to survive, and for the scan of the listing for panicking paths: the remainder by `max_iter` must not bring a division panic",
+    ),
     // ----------------------------------------------------------- handler
     Row {
         func: "gs_probe_clear_handler",
@@ -917,7 +923,6 @@ pub const UNPROBED: &[(&str, &str)] = &[
     ("jitter::with_entropy", "builder"),
     ("jitter::with_max_iter", "builder"),
     ("jitter::seed", "one volatile store"),
-    ("jitter::delay", "busy loop on a volatile counter, no check"),
     // measured by symbol, not through a wrapper
     (
         "handler::glitch_trigger",

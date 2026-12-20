@@ -227,7 +227,11 @@ mod registered {
             if !ptr.addr() != inv {
                 corrupted();
             }
-            // the two reads must agree as well
+            // The two reads must agree as well. Behind a barrier of its
+            // own: two adjacent guards with the same reaction are an
+            // `a || b` to the compiler, which may then test them with one
+            // conditional-compare chain and a single branch.
+            barrier();
             if ptr != first {
                 corrupted();
             }

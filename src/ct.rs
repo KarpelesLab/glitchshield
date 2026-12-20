@@ -206,6 +206,10 @@ fn check_distinct(a: &[u8], b: &[u8], la: &Volatile<usize>, lb: &Volatile<usize>
     // now, instead of reusing an earlier comparison.
     let pa = core::hint::black_box(a.as_ptr());
     let pb = core::hint::black_box(b.as_ptr());
+    // One guard made of three conditions that must ALL hold: unlike an
+    // `a || b` of two independent detections (see `check_clean`), nothing
+    // is lost when the compiler tests it with a single branch. The
+    // redundancy is in the two calls.
     if core::ptr::eq(pa, pb) && la.get() != 0 && la.get() == lb.get() {
         glitch_trigger(Reason::Ct);
     }

@@ -269,6 +269,23 @@ impl Listing {
         self.functions.keys().map(String::as_str)
     }
 
+    /// Direct calls to the panic machinery of `core` (`caller -> callee`),
+    /// anywhere in the listing: a bounds check, an arithmetic check or an
+    /// `unwrap` that the compiler could not prove dead. Library code must
+    /// not have any; a detection goes to the glitch handler, not to the
+    /// panic handler.
+    pub fn panicking_calls(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for (name, metrics) in &self.functions {
+            for callee in metrics.calls.keys() {
+                if callee.contains("panic") || callee.contains("unwrap_failed") {
+                    found.push(format!("{name} -> {callee}"));
+                }
+            }
+        }
+        found
+    }
+
     /// The unique function whose symbol is `pattern`, or else contains it.
     pub fn find(&self, pattern: &str) -> Result<&str, String> {
         if let Some((name, _)) = self.functions.get_key_value(pattern) {
@@ -1323,6 +1340,29 @@ f:
         assert_eq!(m.loads, 0);
         assert!(!m.consts.contains(&!TRUE));
         assert!(!m.consts.contains(&!FALSE));
+    }
+
+    #[test]
+    fn panicking_paths_are_listed() {
+        let text = "
+	.type	f,@function
+f:
+	bltu	a1, a2, .Lok
+	call	_RNvNtCs_4core9panicking18panic_bounds_check
+.Lok:
+	ret
+	.size	f, .Lend-f
+";
+        let listing = Listing::parse(Arch::RiscV, text);
+        assert_eq!(
+            listing.panicking_calls(),
+            ["f -> _RNvNtCs_4core9panicking18panic_bounds_check"]
+        );
+        assert!(
+            Listing::parse(Arch::RiscV, RV_BOOL_VERIFY)
+                .panicking_calls()
+                .is_empty()
+        );
     }
 
     #[test]

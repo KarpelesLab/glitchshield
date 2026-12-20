@@ -19,7 +19,7 @@
 
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
-    CallStack, FlowSig, GsBool, Reason, SecState, SecSwitch, SecU32, SecU32Dual, SecU64,
+    CallStack, FlowSig, GsBool, Jitter, Reason, SecState, SecSwitch, SecU32, SecU32Dual, SecU64,
     StepCounter, counted, ct, gs_enum, gs_if, range_check, switch_default_attack,
 };
 
@@ -561,4 +561,13 @@ pub extern "C" fn gs_probe_flowsig_unseal(sig: &FlowSig, expected: u32, sealed: 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_flowsig_suspend(sig: &mut FlowSig) -> u32 {
     sig.suspend()
+}
+
+// ---------------------------------------------------------------- jitter
+
+/// Not a check: here so that the busy loop survives (volatile counter)
+/// and so that the remainder has no division-by-zero panic path.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_jitter_delay(jitter: &mut Jitter) {
+    jitter.delay();
 }

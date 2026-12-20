@@ -16,6 +16,9 @@
 //!     --target riscv32imc-unknown-none-elf --opt 3 --handler registered
 //! ```
 //!
+//! Besides the table, it fails on any call to the panic machinery in a
+//! listing (library code must not have a panicking path).
+//!
 //! It also reads glitchshield's sources and fails if a public function
 //! has neither a probe nor an entry in `expect::UNPROBED` (see
 //! [`coverage`]).
@@ -470,6 +473,11 @@ fn main() -> ExitCode {
                         config_failures += 1;
                         println!("   FAIL {}: {violation}", row.func);
                     }
+                }
+                // no panicking path in the library code of the probe
+                for call in listing.panicking_calls() {
+                    config_failures += 1;
+                    println!("   FAIL panicking path: {call}");
                 }
                 // a probe without expectations is a hole in the table
                 for name in listing.function_names() {
