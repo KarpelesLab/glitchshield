@@ -12,6 +12,16 @@ pub struct Symbol {
     pub name: String,
 }
 
+/// An allocated section (`SHF_ALLOC`) of the image.
+#[derive(Clone, Debug)]
+pub struct Section {
+    pub name: String,
+    pub addr: u32,
+    pub size: u32,
+    /// `SHT_NOBITS`: takes room in memory, not in the image (`.bss`).
+    pub nobits: bool,
+}
+
 /// A firmware image ready to run.
 pub struct Image {
     /// Instruction set, from the ELF header.
@@ -26,6 +36,8 @@ pub struct Image {
     pub ram: Vec<u8>,
     /// Function symbols sorted by address.
     pub symbols: Vec<Symbol>,
+    /// Allocated, non-empty sections, in file order.
+    pub sections: Vec<Section>,
 }
 
 fn u16_at(data: &[u8], off: usize) -> Result<u32, String> {
@@ -94,6 +106,31 @@ impl Image {
                 .copy_from_slice(slice(data, offset, filesz)?);
         }
 
+        // Allocated sections, for the size report.
+        let shstrndx = u16_at(data, 50)? as usize;
+        let names = if shstrndx < shnum {
+            let sh = shoff + shstrndx * shentsize;
+            slice(data, u32_at(data, sh + 16)?, u32_at(data, sh + 20)?)?
+        } else {
+            &[]
+        };
+        let mut sections = Vec::new();
+        for i in 0..shnum {
+            let sh = shoff + i * shentsize;
+            let size = u32_at(data, sh + 20)?;
+            if u32_at(data, sh + 8)? & 2 == 0 || size == 0 {
+                continue; // not SHF_ALLOC
+            }
+            let name = names.get(u32_at(data, sh)? as usize..).unwrap_or(&[]);
+            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            sections.push(Section {
+                name: String::from_utf8_lossy(&name[..end]).into_owned(),
+                addr: u32_at(data, sh + 12)?,
+                size,
+                nobits: u32_at(data, sh + 4)? == 8,
+            });
+        }
+
         let mut symbols = Vec::new();
         for i in 0..shnum {
             let sh = shoff + i * shentsize;
@@ -146,6 +183,7 @@ impl Image {
             flash: Flash { bytes: flash },
             ram,
             symbols,
+            sections,
         })
     }
 
