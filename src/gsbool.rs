@@ -9,6 +9,26 @@ use crate::volatile::{Volatile, barrier};
 const TRUE: u32 = 0xF692_3C8A;
 const FALSE: u32 = 0x72A7_D88C;
 const UNKNOWN: u32 = 0x7558_5125;
+/// Difference of the two encodings: `x ^ DELTA` swaps `TRUE` and `FALSE`.
+const DELTA: u32 = TRUE ^ FALSE;
+
+/// All-ones if `x` is zero, zero otherwise, without a comparison.
+///
+/// The crate never turns a decision into a hardened constant with a
+/// branch: `if d { TRUE } else { FALSE }` compiles to "branch, load
+/// FALSE, jump, load TRUE", where skipping the jump or inverting the
+/// branch yields a clean `TRUE`. The encodings are selected
+/// arithmetically from a full-width mask instead (see [`dual_masks`]).
+#[inline(always)]
+pub(crate) const fn mask_zero(x: u32) -> u32 {
+    ((x | x.wrapping_neg()) >> 31).wrapping_sub(1)
+}
+
+/// All-ones if `x` is not zero, zero otherwise, without a comparison.
+#[inline(always)]
+pub(crate) const fn mask_nonzero(x: u32) -> u32 {
+    0u32.wrapping_sub((x | x.wrapping_neg()) >> 31)
+}
 
 /// A hardened boolean, stored on 32 bits.
 ///
@@ -80,9 +100,14 @@ impl GsBool {
     /// the computation that produced it. Prefer producers that return a
     /// `GsBool` directly (hardened comparisons, [`ct::eq`](crate::ct::eq),
     /// ...).
+    ///
+    /// The encoding is selected arithmetically from a mask that went
+    /// through an optimizer black box, not with a branch: there is no
+    /// "load `TRUE`" block that a skipped jump could fall into.
     #[inline(always)]
     pub const fn from_bool(b: bool) -> Self {
-        if b { Self::TRUE } else { Self::FALSE }
+        let mask = core::hint::black_box(0u32.wrapping_sub(b as u32));
+        Self(FALSE ^ (mask & DELTA))
     }
 
     /// Wrap a raw 32-bit word without validating it (e.g. a value read
@@ -121,15 +146,15 @@ impl GsBool {
     pub fn not(self) -> Self {
         let c = Volatile::new(self.0);
         self.verify();
-        let r = if c.get() == TRUE { FALSE } else { TRUE };
+        // No decision at all: XOR with the difference of the two
+        // encodings swaps them (and keeps an invalid word invalid).
+        let r = Volatile::new(c.get() ^ DELTA);
         barrier();
         let nc = Volatile::new(!c.get());
         barrier();
-        // complement-domain cross-check of the decision
-        if (r == FALSE) != (nc.get() == !TRUE) {
-            glitch_trigger(Reason::Bool);
-        }
-        Self(r)
+        // complement domain: the same swap on the complemented operand
+        let nr = Volatile::new(nc.get() ^ DELTA);
+        finish(&r, &nr)
     }
 
     /// Hardened logical AND.
@@ -138,19 +163,19 @@ impl GsBool {
         let cb = Volatile::new(other.0);
         self.verify();
         other.verify();
-        let r = if ca.get() == TRUE && cb.get() == TRUE {
-            TRUE
-        } else {
-            FALSE
-        };
+        // Bitwise on the encodings, no decision: where the encodings
+        // agree the bit is kept, where only TRUE has the bit it takes
+        // `a & b`, where only FALSE has it it takes `a | b`.
+        let (a, b) = (ca.get(), cb.get());
+        let r = Volatile::new((a & b) | (FALSE & (a | b)));
         barrier();
         let na = Volatile::new(!ca.get());
         let nb = Volatile::new(!cb.get());
         barrier();
-        if (r == TRUE) != (na.get() == !TRUE && nb.get() == !TRUE) {
-            glitch_trigger(Reason::Bool);
-        }
-        Self(r)
+        // complement domain: De Morgan form on the complemented operands
+        let (a, b) = (na.get(), nb.get());
+        let nr = Volatile::new((a | b) & (!FALSE | (a & b)));
+        finish(&r, &nr)
     }
 
     /// Hardened logical OR.
@@ -159,19 +184,17 @@ impl GsBool {
         let cb = Volatile::new(other.0);
         self.verify();
         other.verify();
-        let r = if ca.get() == TRUE || cb.get() == TRUE {
-            TRUE
-        } else {
-            FALSE
-        };
+        // Same construction as `and`, with the roles of the encodings
+        // swapped.
+        let (a, b) = (ca.get(), cb.get());
+        let r = Volatile::new((a & b) | (TRUE & (a | b)));
         barrier();
         let na = Volatile::new(!ca.get());
         let nb = Volatile::new(!cb.get());
         barrier();
-        if (r == TRUE) != (na.get() == !TRUE || nb.get() == !TRUE) {
-            glitch_trigger(Reason::Bool);
-        }
-        Self(r)
+        let (a, b) = (na.get(), nb.get());
+        let nr = Volatile::new((a | b) & (!TRUE | (a & b)));
+        finish(&r, &nr)
     }
 
     /// Hardened logical XOR: `TRUE` when the operands differ.
@@ -180,17 +203,17 @@ impl GsBool {
         let cb = Volatile::new(other.0);
         self.verify();
         other.verify();
-        let r = if ca.get() != cb.get() { TRUE } else { FALSE };
+        // `a ^ b` is 0 for equal operands and DELTA for different ones:
+        // adding it to FALSE gives the result without a decision.
+        let r = Volatile::new(FALSE ^ (ca.get() ^ cb.get()));
         barrier();
         let na = Volatile::new(!ca.get());
         let nb = Volatile::new(!cb.get());
         barrier();
-        // complement domain: the operands differ iff `!a ^ !b` is the
-        // (constant) difference of the two encodings
-        if (r == TRUE) != ((na.get() ^ nb.get()) == (TRUE ^ FALSE)) {
-            glitch_trigger(Reason::Bool);
-        }
-        Self(r)
+        // complement domain: `!a ^ !b` is the same difference, applied
+        // to the complemented encoding
+        let nr = Volatile::new(!FALSE ^ (na.get() ^ nb.get()));
+        finish(&r, &nr)
     }
 
     /// Hardened equality of two hardened booleans: `TRUE` when both are
@@ -210,15 +233,13 @@ impl GsBool {
         let cb = Volatile::new(other.0);
         self.verify();
         other.verify();
-        let r = if ca.get() == cb.get() { TRUE } else { FALSE };
+        let r = Volatile::new(TRUE ^ (ca.get() ^ cb.get()));
         barrier();
         let na = Volatile::new(!ca.get());
         let nb = Volatile::new(!cb.get());
         barrier();
-        if (r == TRUE) != ((na.get() ^ nb.get()) == 0) {
-            glitch_trigger(Reason::Bool);
-        }
-        Self(r)
+        let nr = Volatile::new(!TRUE ^ (na.get() ^ nb.get()));
+        finish(&r, &nr)
     }
 
     /// Hardened gate: returns only if `self` is `TRUE` (dual-checked),
@@ -255,6 +276,74 @@ impl GsBool {
     /// ```
     pub fn assert_false_with(self, reason: Reason) {
         assert_not_bool(self, reason);
+    }
+
+    /// Seal a word under a `TRUE` decision: the result only turns back
+    /// into `word` through [`unseal`](Self::unseal) on a `GsBool` that
+    /// really holds `TRUE`. `const`: meant to be evaluated at compile
+    /// time, so that `word` itself is nowhere in the image.
+    #[must_use]
+    pub const fn seal(word: u32) -> u32 {
+        word ^ TRUE
+    }
+
+    /// Hardened gate that also releases a sealed word: returns only if
+    /// `self` is `TRUE` (dual-checked, [`Reason::Branch`] otherwise), and
+    /// the returned value is computed **from the stored decision**, not
+    /// from a constant.
+    ///
+    /// # Why
+    ///
+    /// Every check placed *before* a sensitive action shares one blind
+    /// spot: a fault that corrupts a jump target (one flipped bit in the
+    /// offset of a call, a skipped `auipc`) can land *behind* the checks,
+    /// directly on the action. If the action is "write this constant to
+    /// that register", "jump to this address" or "use this key", it then
+    /// simply runs.
+    ///
+    /// The countermeasure is to make the action unable to work without
+    /// the decision. Keep the critical word (command value, address,
+    /// key-slot index, mask of a key) sealed, and unseal it with the
+    /// decision at the point of use, inside the function that performs
+    /// the action:
+    ///
+    /// ```
+    /// use glitchshield::{GsBool, ct};
+    ///
+    /// const UNLOCK_COMMAND: u32 = 0x3CA5_96C3;
+    /// const SEALED_UNLOCK: u32 = GsBool::seal(UNLOCK_COMMAND);
+    ///
+    /// fn write_lock_register(_word: u32) { /* ... */ }
+    ///
+    /// fn do_unlock(ok: GsBool) {
+    ///     // wherever execution comes from, the command is only right
+    ///     // if `ok` holds TRUE here
+    ///     write_lock_register(ok.unseal(SEALED_UNLOCK));
+    /// }
+    ///
+    /// static REFERENCE: [u8; 4] = *b"1234";
+    /// let entered = *b"1234";
+    /// let ok = ct::eq_distinct(&entered, &REFERENCE);
+    /// do_unlock(ok);
+    /// assert_eq!(ok.unseal(SEALED_UNLOCK), UNLOCK_COMMAND);
+    /// ```
+    ///
+    /// Reaching the action with a `FALSE` or undecided flag (or with
+    /// whatever a wild jump left in the registers) produces a wrong word,
+    /// several bits away from the right one, instead of the action.
+    /// Pass the `GsBool` itself down to the function that acts; do not
+    /// unseal early and carry the clear word around.
+    /// [`FlowSig::unseal`](crate::FlowSig::unseal) does the same with the
+    /// flow signature, and the two can be chained.
+    #[must_use = "the unsealed word is the point of the call"]
+    pub fn unseal(self, sealed: u32) -> u32 {
+        let c = Volatile::new(self.0);
+        assert_bool(self, Reason::Branch);
+        barrier();
+        // from the slot, not from the constant the check compared with
+        let word = sealed ^ c.get();
+        barrier();
+        word
     }
 
     /// Decode to a plain `bool` (`true` for `FALSE`), after validation
@@ -339,23 +428,97 @@ pub(crate) fn assert_not_bool(b: GsBool, reason: Reason) {
 /// Turn a decision computed twice (once in the value domain, once in the
 /// complement domain) into a `GsBool`, cross-checking the two results.
 ///
-/// The second decision is kept *inverted* in its own volatile slot, so the
-/// two are never compared as the same bit pattern.
+/// Neither decision is ever branched on: each is widened to a mask and
+/// selects its encoding arithmetically (see [`dual_masks`]). The two
+/// closures are run one after the other, the first result being stored
+/// before the second computation starts.
 #[inline(always)]
-pub(crate) fn dual_decision(value_domain: bool, complement_domain: bool, reason: Reason) -> GsBool {
-    let r1 = Volatile::new(GsBool::from_bool(value_domain).0);
-    let r2 = Volatile::new(!GsBool::from_bool(complement_domain).0);
-    if r1.get() != !r2.get() {
+pub(crate) fn dual_decision(
+    value_domain: impl FnOnce() -> bool,
+    complement_domain: impl FnOnce() -> bool,
+    reason: Reason,
+) -> GsBool {
+    dual_masks(
+        || 0u32.wrapping_sub(value_domain() as u32),
+        || (complement_domain() as u32).wrapping_sub(1),
+        reason,
+    )
+}
+
+/// Masks of the two selectors: a selector is stored XORed with its mask,
+/// so that neither `0` nor `!0` (what a load from the wrong place most
+/// likely returns) selects a valid encoding. Each mask has some of the
+/// bits of `DELTA` set and some clear.
+const SEL_T: u32 = 0x5AC3_3CA5;
+const SEL_F: u32 = 0xA53C_C35A;
+const _: () = assert!(SEL_T & DELTA != 0 && !SEL_T & DELTA != 0);
+const _: () = assert!(SEL_F & DELTA != 0 && !SEL_F & DELTA != 0);
+
+/// Materialize a decision from two independently computed masks:
+/// `if_true` returns all-ones when the value domain says "true" (zero
+/// otherwise), `if_false` returns all-ones when the complement domain
+/// says "false" (zero otherwise).
+///
+/// * The value-domain result is `FALSE ^ (if_true & DELTA)`, the
+///   complement-domain result is `!TRUE ^ (if_false & DELTA)`: no branch,
+///   and `TRUE` is never loaded as a constant. Each mask is read back from
+///   its own volatile slot, so the optimizer cannot recognise the
+///   selection and turn it back into a conditional jump.
+/// * The value-domain word is computed and stored before `if_false` is
+///   even called, so the two computations are not interleaved: one
+///   corrupted instruction cannot touch both.
+/// * The cross-checks run on the two **materialized** words, after they
+///   exist: they must be exact complements (checked in two different
+///   forms) and the complement-domain word must be a valid encoding.
+/// * The returned word is recombined from both (`r & !nr`), so if the
+///   checks themselves are skipped, two results that disagree give an
+///   invalid `GsBool`, not the result of one of them.
+#[inline(always)]
+pub(crate) fn dual_masks(
+    if_true: impl FnOnce() -> u32,
+    if_false: impl FnOnce() -> u32,
+    reason: Reason,
+) -> GsBool {
+    let st = Volatile::new(if_true() ^ SEL_T);
+    barrier();
+    let r = Volatile::new(FALSE ^ ((st.get() ^ SEL_T) & DELTA));
+    barrier();
+    let sf = Volatile::new(if_false() ^ SEL_F);
+    barrier();
+    let nr = Volatile::new(!TRUE ^ ((sf.get() ^ SEL_F) & DELTA));
+    finish_with(&r, &nr, reason)
+}
+
+/// [`finish_with`] for the logical operators ([`Reason::Bool`]).
+#[inline(always)]
+fn finish(r: &Volatile<u32>, nr: &Volatile<u32>) -> GsBool {
+    finish_with(r, nr, Reason::Bool)
+}
+
+/// Last step of every producer of a `GsBool`: `r` holds the result
+/// computed in the value domain, `nr` its complement computed in the
+/// complement domain. Both are checked *as stored*.
+#[inline(always)]
+fn finish_with(r: &Volatile<u32>, nr: &Volatile<u32>, reason: Reason) -> GsBool {
+    barrier();
+    if r.get() != !nr.get() {
         glitch_trigger(reason);
     }
     barrier();
-    let res = r1.get();
-    // Same property in a different form (`x + !x == !0`), so the two
-    // checks do not compile to the same instruction sequence.
-    if res.wrapping_add(r2.get()).wrapping_add(1) != 0 {
+    // validity, in the complement domain (keeps `TRUE` out of the
+    // registers while the result is `FALSE`)
+    if nr.get() != !TRUE && nr.get() != !FALSE {
         glitch_trigger(reason);
     }
-    GsBool(res)
+    barrier();
+    let res = r.get();
+    // Same property as the first check in a different form
+    // (`x + !x == !0`), so the two do not compile to the same
+    // instruction sequence.
+    if res.wrapping_add(nr.get()).wrapping_add(1) != 0 {
+        glitch_trigger(reason);
+    }
+    GsBool(res & !nr.get())
 }
 
 impl Default for GsBool {
@@ -476,6 +639,60 @@ mod tests {
         assert_eq!(latch, F);
         assert_eq!(GsBool::from(true), T);
         assert_eq!(GsBool::default(), GsBool::UNKNOWN);
+    }
+
+    #[test]
+    fn sealed_word() {
+        panic_on_glitch();
+        const WORD: u32 = 0x3CA5_96C3;
+        const SEALED: u32 = GsBool::seal(WORD);
+        assert_ne!(SEALED, WORD);
+        assert_eq!(T.unseal(SEALED), WORD);
+        // what a jump over the gate would compute from a FALSE flag
+        assert!((SEALED ^ F.to_raw() ^ WORD).count_ones() >= 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Branch")]
+    fn unseal_on_false() {
+        panic_on_glitch();
+        let _ = F.unseal(GsBool::seal(1));
+    }
+
+    #[test]
+    fn branchless_encoding() {
+        panic_on_glitch();
+        assert_eq!(GsBool::from_bool(true), T);
+        assert_eq!(GsBool::from_bool(false), F);
+        const C: GsBool = GsBool::from_bool(true);
+        assert_eq!(C, T);
+        assert_eq!(mask_zero(0), u32::MAX);
+        assert_eq!(mask_nonzero(0), 0);
+        for x in [1, 2, 0x80, 0x8000_0000, u32::MAX] {
+            assert_eq!(mask_zero(x), 0);
+            assert_eq!(mask_nonzero(x), u32::MAX);
+        }
+        for (v, c) in [(true, true), (false, false)] {
+            assert_eq!(
+                dual_decision(|| v, || c, Reason::Bool),
+                GsBool::from_bool(v)
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: SecVal")]
+    fn domains_disagree() {
+        panic_on_glitch();
+        let _ = dual_decision(|| true, || false, Reason::SecVal);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Ct")]
+    fn selector_corrupted() {
+        panic_on_glitch();
+        // neither all-ones nor zero: no valid encoding comes out
+        let _ = dual_masks(|| 0x0000_FFFF, || 0xFFFF_0000, Reason::Ct);
     }
 
     #[test]

@@ -117,11 +117,15 @@ pub mod __private {
         const INVALID: Reason = Reason::Branch;
         #[inline(always)]
         fn raw(self) -> u32 {
-            if self { TRUE } else { FALSE }
+            // branchless: mask through a black box, then arithmetic
+            GsBool::from_bool(self).to_raw()
         }
         #[inline(always)]
         fn raw_complement(self) -> u32 {
-            if self { !TRUE } else { !FALSE }
+            // Branchless, and in a different form from `raw`: the mask
+            // is all-ones for `false` and selects from `!TRUE`.
+            let mask = core::hint::black_box((self as u32).wrapping_sub(1));
+            !TRUE ^ (mask & (TRUE ^ FALSE))
         }
     }
 

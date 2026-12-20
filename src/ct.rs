@@ -9,7 +9,7 @@
 //! The selection functions take their condition as a [`GsBool`]; an
 //! invalid one triggers [`Reason::Bool`].
 
-use crate::gsbool::GsBool;
+use crate::gsbool::{GsBool, dual_masks, mask_nonzero, mask_zero};
 use crate::handler::{Reason, glitch_trigger};
 use crate::volatile::{Volatile, barrier, read_u8};
 
@@ -20,50 +20,180 @@ use crate::volatile::{Volatile, barrier, read_u8};
 /// compare unequal, after their common prefix has still been processed.
 ///
 /// This is the counterpart of upstream's `gs_ct_memcmp`.
+///
+/// # How it resists faults
+///
+/// The comparison is done **twice, by two independent loops**:
+///
+/// 1. forward over `a`, in the value domain (`diff |= a[i] ^ b[i]`);
+/// 2. backward over `b`, in the complement domain
+///    (`ndiff &= !b[i] ^ a[i]`), on bytes that are read again.
+///
+/// Each loop has its own index, its own bound (the length of `a` for the
+/// first, of `b` for the second), its own round counter (counting up in
+/// the first, down from all-ones in the second) checked against a
+/// volatile copy of that length, and its own evaluation of the length
+/// mismatch. A fault in one loop (a skipped round, a corrupted bound,
+/// index or pointer, a wrong byte loaded, a corrupted XOR) is not
+/// replayed in the other, and the two accumulators are cross-checked
+/// ([`Reason::Ct`]). The result is then materialized without a branch,
+/// separately from each accumulator, and the two materialized words are
+/// cross-checked again (see `GsBool`'s producers).
+///
+/// # One thing it cannot see
+///
+/// A fault in the **caller** that makes both arguments designate the same
+/// buffer (one flipped bit in the register number of the move that
+/// passes a pointer is enough) turns the call into "compare the reference
+/// with itself", which is honestly equal. When a candidate is checked
+/// against a reference, which are never the same buffer, use
+/// [`eq_distinct`]: it treats that situation as an attack.
 pub fn eq(a: &[u8], b: &[u8]) -> GsBool {
-    // Fold a length mismatch into the accumulators: 1 if lengths differ.
-    let ld = a.len() ^ b.len();
-    let l = ((ld | ld.wrapping_neg()) >> (usize::BITS - 1)) as u8;
+    compare(a, b, false)
+}
 
-    let mut diff = Volatile::new(l); // value domain: OR of differences
-    let mut ndiff = Volatile::new(!l); // complement domain: AND of !differences
-    let mut rounds = Rounds::new();
-    for (x, y) in a.iter().zip(b) {
-        let d = read_u8(x) ^ read_u8(y);
-        diff.set(diff.get() | d);
-        ndiff.set(ndiff.get() & !d);
-        rounds.next();
+/// [`eq`] for two buffers that are known to be **different objects**: a
+/// candidate (PIN, MAC, signature, hash) against its reference.
+///
+/// Same comparison and same result as [`eq`], except that being given the
+/// *same address* with the same non-zero length on both sides calls the
+/// handler ([`Reason::Ct`]) instead of returning `TRUE`. No honest check
+/// of a candidate looks like that, while it is exactly what one flipped
+/// bit in a pointer argument produces (the reference compared with
+/// itself: always equal). The test is made on entry and again after the
+/// two passes.
+///
+/// Two distinct buffers with equal contents, empty slices, and
+/// overlapping slices at different addresses are compared normally.
+/// Do **not** use it where the operands may legitimately be the same
+/// object, e.g. two `const` byte strings (the compiler is free to merge
+/// identical constants) or a reflexive `x == x`: use [`eq`] there.
+///
+/// ```
+/// use glitchshield::ct;
+///
+/// static REFERENCE_PIN: [u8; 4] = *b"1234";
+///
+/// let entered = *b"1234"; // a buffer of its own
+/// ct::eq_distinct(&entered, &REFERENCE_PIN).assert_true();
+/// ct::eq_distinct(b"0000", &REFERENCE_PIN).assert_false();
+/// ```
+pub fn eq_distinct(candidate: &[u8], reference: &[u8]) -> GsBool {
+    compare(candidate, reference, true)
+}
+
+/// Body of [`eq`] and [`eq_distinct`].
+#[inline(always)]
+fn compare(a: &[u8], b: &[u8], distinct: bool) -> GsBool {
+    // Each length is kept in its own volatile slot: the loop bounds below
+    // come from the arguments, the expected round counts from the slots.
+    let la = Volatile::new(a.len());
+    let lb = Volatile::new(b.len());
+    if distinct {
+        check_distinct(a, b, &la, &lb);
     }
-    rounds.verify(a.len().min(b.len()));
+
+    // Pass 1: value domain, forward over `a`. The accumulator is a tagged
+    // word: "equal" is `ACC`, not zero. A length mismatch is folded in:
+    // all-ones in the low byte if the lengths differ.
+    let ld = la.get() ^ lb.get();
+    let l = 0u8.wrapping_sub(((ld | ld.wrapping_neg()) >> (usize::BITS - 1)) as u8);
+    let mut diff = Volatile::new(ACC | l as u32); // OR of the differences
+    let mut rounds = Rounds::new();
+    let mut i = 0usize;
+    while i < a.len() {
+        // The lengths are public: a byte without a counterpart is a
+        // difference.
+        let d = match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) => read_u8(x) ^ read_u8(y),
+            _ => 0xFF,
+        };
+        diff.set(diff.get() | d as u32);
+        rounds.next();
+        i = i.wrapping_add(1);
+    }
+    rounds.verify(la.get());
+    barrier();
+
+    // Pass 2: complement domain, backward over `b`, everything read and
+    // computed again. "Equal" is `!ACC`.
+    let ld = lb.get() ^ la.get();
+    let l = 0u8.wrapping_sub(((ld | ld.wrapping_neg()) >> (usize::BITS - 1)) as u8);
+    let mut ndiff = Volatile::new(!ACC ^ l as u32); // AND of the complemented differences
+    let mut nrounds = RoundsDown::new();
+    let mut j = b.len();
+    while j > 0 {
+        j = j.wrapping_sub(1);
+        let nd = match (b.get(j), a.get(j)) {
+            (Some(y), Some(x)) => !read_u8(y) ^ read_u8(x),
+            _ => 0,
+        };
+        ndiff.set(ndiff.get() & (nd as u32 | !0xFF));
+        nrounds.next();
+    }
+    nrounds.verify(lb.get());
+
     barrier();
     if !diff.get() != ndiff.get() {
         glitch_trigger(Reason::Ct);
     }
     barrier();
-    let res = GsBool::from_bool(diff.get() == 0);
-    barrier();
-    // complement-domain cross-check of the final mapping
-    if (res.to_raw() == GsBool::TRUE.to_raw()) != (ndiff.get() == 0xFF) {
+    if distinct {
+        // again, on the registers the two passes just used
+        check_distinct(a, b, &la, &lb);
+    }
+    // Branchless materialization, one domain per accumulator, cross-checked
+    // on the materialized words.
+    dual_masks(
+        || mask_zero(diff.get() ^ ACC),
+        || mask_nonzero(ndiff.get() ^ !ACC),
+        Reason::Ct,
+    )
+}
+
+/// "No difference" value of the value-domain accumulator of the byte
+/// compare (its complement in the other domain). Deliberately neither `0`
+/// nor `!0`, with a clear low byte for the accumulated differences: a
+/// word loaded from the wrong place does not read as "equal".
+const ACC: u32 = 0xC3A5_6900;
+/// Same idea for the word compares: `a ^ b ^ EQ` in the value domain,
+/// `!a ^ b ^ NEQ` in the complement domain.
+const EQ: u32 = 0x3C96_A55A;
+const NEQ: u32 = 0x695A_C3A5;
+
+/// The two operands of a comparison must not be the very same buffer
+/// (same address, same non-zero length): see [`eq_distinct`].
+#[inline(always)]
+fn check_distinct(a: &[u8], b: &[u8], la: &Volatile<usize>, lb: &Volatile<usize>) {
+    // The black box makes each call re-read the pointers where they live
+    // now, instead of reusing an earlier comparison.
+    let pa = core::hint::black_box(a.as_ptr());
+    let pb = core::hint::black_box(b.as_ptr());
+    if core::ptr::eq(pa, pb) && la.get() != 0 && la.get() == lb.get() {
         glitch_trigger(Reason::Ct);
     }
-    res
+    barrier();
 }
 
 /// Branchless 32-bit equality with the same dual-domain cross-check.
+///
+/// The two domains work on separate volatile copies of the operands: the
+/// value domain computes `a ^ b`, the complement domain `!a ^ b`.
 pub fn eq_u32(a: u32, b: u32) -> GsBool {
-    let d = Volatile::new(a ^ b);
-    let nd = Volatile::new(!(a ^ b)); // independently recomputed
+    let (va, vb) = (Volatile::new(a), Volatile::new(b));
+    let d = Volatile::new(va.get() ^ vb.get() ^ EQ);
     barrier();
-    if !d.get() != nd.get() {
+    let nd = Volatile::new(!va.get() ^ vb.get() ^ NEQ); // independently recomputed
+    barrier();
+    if (d.get() ^ nd.get()) != !(EQ ^ NEQ) {
         glitch_trigger(Reason::Ct);
     }
     barrier();
-    let res = GsBool::from_bool(d.get() == 0);
-    barrier();
-    if (res.to_raw() == GsBool::TRUE.to_raw()) != (nd.get() == u32::MAX) {
-        glitch_trigger(Reason::Ct);
-    }
-    res
+    dual_masks(
+        || mask_zero(d.get() ^ EQ),
+        || mask_nonzero(nd.get() ^ !NEQ),
+        Reason::Ct,
+    )
 }
 
 /// Branchless 64-bit equality with the same dual-domain cross-check.
@@ -75,19 +205,28 @@ pub fn eq_u32(a: u32, b: u32) -> GsBool {
 /// ct::eq_u64(1 << 40, 0).assert_false();
 /// ```
 pub fn eq_u64(a: u64, b: u64) -> GsBool {
-    let d = Volatile::new(a ^ b);
-    let nd = Volatile::new(!(a ^ b)); // independently recomputed
+    const EQ64: u64 = (EQ as u64) << 32 | NEQ as u64;
+    const NEQ64: u64 = (NEQ as u64) << 32 | EQ as u64;
+    let (va, vb) = (Volatile::new(a), Volatile::new(b));
+    let d = Volatile::new(va.get() ^ vb.get() ^ EQ64);
     barrier();
-    if !d.get() != nd.get() {
+    let nd = Volatile::new(!va.get() ^ vb.get() ^ NEQ64); // independently recomputed
+    barrier();
+    if (d.get() ^ nd.get()) != !(EQ64 ^ NEQ64) {
         glitch_trigger(Reason::Ct);
     }
     barrier();
-    let res = GsBool::from_bool(d.get() == 0);
-    barrier();
-    if (res.to_raw() == GsBool::TRUE.to_raw()) != (nd.get() == u64::MAX) {
-        glitch_trigger(Reason::Ct);
-    }
-    res
+    dual_masks(
+        || {
+            let d = d.get() ^ EQ64;
+            mask_zero((d as u32) | ((d >> 32) as u32))
+        },
+        || {
+            let nd = nd.get() ^ !NEQ64;
+            mask_nonzero((nd as u32) | ((nd >> 32) as u32))
+        },
+        Reason::Ct,
+    )
 }
 
 /// Loop-trip counter of the byte-string primitives: a volatile count of
@@ -113,6 +252,34 @@ impl Rounds {
         }
         barrier();
         if !self.0.get() != !expected {
+            glitch_trigger(Reason::Ct);
+        }
+    }
+}
+
+/// Loop-trip counter of the complement-domain pass: starts at all-ones
+/// and counts down, so it holds the complement of the number of rounds.
+struct RoundsDown(Volatile<usize>);
+
+impl RoundsDown {
+    #[inline(always)]
+    fn new() -> Self {
+        Self(Volatile::new(usize::MAX))
+    }
+
+    #[inline(always)]
+    fn next(&mut self) {
+        self.0.set(self.0.get().wrapping_sub(1));
+    }
+
+    #[inline(always)]
+    fn verify(&self, expected: usize) {
+        barrier();
+        if (self.0.get() ^ expected) != usize::MAX {
+            glitch_trigger(Reason::Ct);
+        }
+        barrier();
+        if !self.0.get() != expected {
             glitch_trigger(Reason::Ct);
         }
     }
@@ -308,6 +475,45 @@ mod tests {
         assert_eq!(eq(b"", b""), GsBool::TRUE);
         assert_eq!(eq(b"123", b"1234"), GsBool::FALSE);
         assert_eq!(eq(b"", b"1"), GsBool::FALSE);
+        assert_eq!(eq(b"1234", b"123"), GsBool::FALSE);
+        assert_eq!(eq(b"1", b""), GsBool::FALSE);
+        // every single differing bit, at every position
+        let reference = [0x5Au8; 9];
+        for i in 0..reference.len() {
+            for bit in 0..8 {
+                let mut other = reference;
+                assert_eq!(eq(&other, &reference), GsBool::TRUE);
+                assert_eq!(eq_distinct(&other, &reference), GsBool::TRUE);
+                other[i] ^= 1 << bit;
+                assert_eq!(eq(&other, &reference), GsBool::FALSE);
+                assert_eq!(eq(&reference, &other), GsBool::FALSE);
+                assert_eq!(eq_distinct(&reference, &other), GsBool::FALSE);
+            }
+        }
+        // the same buffer is an ordinary operand of `eq`
+        assert_eq!(eq(&reference, &reference), GsBool::TRUE);
+        // same buffer, different lengths or empty: an ordinary compare
+        assert_eq!(eq_distinct(&reference[..3], &reference[..4]), GsBool::FALSE);
+        assert_eq!(eq_distinct(&reference[..0], &reference[..0]), GsBool::TRUE);
+        // overlapping, at different addresses
+        assert_eq!(eq_distinct(&reference[..4], &reference[1..5]), GsBool::TRUE);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Ct")]
+    fn same_buffer() {
+        panic_on_glitch();
+        let pin = *b"1234";
+        let _ = eq_distinct(&pin, &pin);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Ct")]
+    fn rounds_down_mismatch() {
+        panic_on_glitch();
+        let mut r = RoundsDown::new();
+        r.next();
+        r.verify(2);
     }
 
     #[test]

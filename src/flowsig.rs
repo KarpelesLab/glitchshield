@@ -91,6 +91,39 @@ impl FlowSig {
         assert_bool(self.sig.eq_plain(expected), Reason::FlowSig);
     }
 
+    /// Seal a word under an expected signature (see
+    /// [`unseal`](Self::unseal)). `const`: meant for compile time.
+    #[must_use]
+    pub const fn seal(expected: u32, word: u32) -> u32 {
+        word ^ expected
+    }
+
+    /// [`verify`](Self::verify), then release a word sealed with
+    /// [`seal`](Self::seal) under the same `expected` signature. The
+    /// result is computed from the **live signature**, not from
+    /// `expected`: code reached by a path that did not execute the signed
+    /// steps (for instance through a corrupted jump landing behind the
+    /// `verify` call) gets a wrong word. See
+    /// [`GsBool::unseal`](crate::GsBool::unseal) for the pattern.
+    ///
+    /// ```
+    /// use glitchshield::{FlowSig, consts::*, flowsig_expect};
+    ///
+    /// const SIG_OK: u32 = flowsig_expect(ENUM_8, &[ENUM_9, ENUM_10]);
+    /// const SEALED_KEY_SLOT: u32 = FlowSig::seal(SIG_OK, 7);
+    ///
+    /// let mut sig = FlowSig::new();
+    /// sig.start(ENUM_8);
+    /// sig.update(ENUM_9);
+    /// sig.update(ENUM_10);
+    /// assert_eq!(sig.unseal(SIG_OK, SEALED_KEY_SLOT), 7);
+    /// ```
+    #[must_use = "the unsealed word is the point of the call"]
+    pub fn unseal(&self, expected: u32, sealed: u32) -> u32 {
+        self.verify(expected);
+        sealed ^ self.sig.get()
+    }
+
     /// Stop and save the signature before calling code that is not part of
     /// the signed sequence. The live signature is scrambled meanwhile.
     #[must_use = "the saved signature must be passed back to `resume`"]
@@ -140,6 +173,16 @@ mod tests {
         sig.update(ENUM_10);
         sig.update(ENUM_11);
         sig.verify(EXPECTED);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: FlowSig")]
+    fn unseal_on_wrong_path() {
+        panic_on_glitch();
+        let mut sig = FlowSig::new();
+        sig.start(ENUM_8);
+        sig.update(ENUM_9);
+        let _ = sig.unseal(EXPECTED, FlowSig::seal(EXPECTED, 7));
     }
 
     #[test]

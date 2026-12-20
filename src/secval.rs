@@ -211,11 +211,13 @@ macro_rules! secure_value {
                 complement: impl FnOnce($vt, $vt) -> bool,
             ) -> GsBool {
                 self.verify();
-                let r1 = value(self.lo(), vb);
-                barrier();
-                // fresh volatile read, complement half
-                let r2 = complement(self.hi(), cb);
-                dual_decision(r1, r2, Reason::SecVal)
+                dual_decision(
+                    || value(self.lo(), vb),
+                    // fresh volatile read, complement half; runs once the
+                    // value-domain result is stored
+                    || complement(self.hi(), cb),
+                    Reason::SecVal,
+                )
             }
 
             /// Hardened equality of two protected values.
@@ -257,12 +259,16 @@ macro_rules! secure_value {
                 (l, nl): ($vt, $vt),
                 reason: Reason,
             ) -> GsBool {
-                let r1 = (a >= b) & (s <= l) & (a.wrapping_sub(b) <= l.wrapping_sub(s));
-                barrier();
-                let r2 = (na <= nb)
-                    & (ns >= nl)
-                    & (na.wrapping_sub(nb).wrapping_sub(1) >= nl.wrapping_sub(ns).wrapping_sub(1));
-                dual_decision(r1, r2, reason)
+                dual_decision(
+                    || (a >= b) & (s <= l) & (a.wrapping_sub(b) <= l.wrapping_sub(s)),
+                    || {
+                        (na <= nb)
+                            & (ns >= nl)
+                            & (na.wrapping_sub(nb).wrapping_sub(1)
+                                >= nl.wrapping_sub(ns).wrapping_sub(1))
+                    },
+                    reason,
+                )
             }
 
             /// Hardened, overflow-safe range check on plain operands: is
