@@ -63,74 +63,86 @@ Before relying on it: read the current results and residual faults in
 a protected configuration), follow your chip vendor's security guidance,
 and test on your own hardware.
 
-## Features
+## What is in it
 
-| Item | Protects against |
+| Item | For |
 |---|---|
-| [`GsBool`] (32-bit hardened boolean), [`consts`] (HD ≥ 8 constants) | single/multi bit-flips on flags and states |
-| [`SecU8`] … [`SecU64`], [`SecUsize`] (`value ‖ !value`), with hardened arithmetic, comparisons and [`range_check`] | corruption of counters, states, lengths, bounds |
-| [`SecU32Dual`] and siblings (two protected copies) | the same bit flipped in both halves of a value |
-| [`gs_enum!`] + [`SecState`] | corrupted or skipped state-machine transitions |
-| [`ct::eq`], [`ct::select_bytes`], [`ct::cond_copy`], `ct::eq_u32/u64`, `ct::select_u32/u64` | timing side channels, glitched compare results |
-| [`gs_if!`], [`SecSwitch`], [`StepCounter`], [`counted`] | skipped/rerouted branches, short-circuited loops |
-| [`CallStack`] (function IDs, armed tokens, [`CallStack::enter`] guard) | skipped calls, unintended calls into sensitive functions |
-| [`FlowSig`] | execution rerouting across whole sequences |
-| [`Jitter`] | attacker's trigger-to-target timing |
+| [`GsBool`] | a decision as a 32-bit word: a few flipped bits give an invalid value, not the opposite answer |
+| [`SecU32`], [`SecU64`], [`SecUsize`] | counters, lengths, bounds stored as `value ‖ !value`, with comparisons that return a [`GsBool`] |
+| [`SecBytes`] | a stored reference (PIN, MAC, hash) and its comparison; erased or displaced memory does not match |
+| [`gs_enum!`] + [`SecState`] | states with distant encodings and checked transitions |
+| [`FlowSig`] | recording the steps and decisions of an operation, and giving the sensitive action a word it can only compute if they all happened |
+| [`gs_if!`] | a branch on a [`GsBool`] that is checked on both sides |
+| [`StepCounter`], [`counted_fold`] | loops that must run all their rounds |
+| [`ct::eq`], [`ct::select_bytes`], [`ct::cond_copy`] | constant-time compare and select on byte strings |
+| [`consts`] | 32 constants at Hamming distance ≥ 8 for identifiers |
+| [`set_glitch_handler`], [`Reason`] | the single reaction to any detection |
+
+That is the whole API. Each job has one way of doing it.
 
 ## Quick start
 
 ```rust
-use glitchshield::{GsBool, Reason, SecU32, ct, gs_if, set_glitch_handler};
+use glitchshield::{FlowSig, Reason, Sealed, SecBytes, SecU32, consts::*, gs_if, set_glitch_handler};
 
 fn reaction(_reason: Reason) {
     // wipe keys, bump a tamper counter, reset the device...
     // Must be idempotent (it is called twice) or never return.
 }
 
-static MAX_TRIES: SecU32 = SecU32::new(3);
+const PAID: u32 = ENUM_0; // identifiers of the steps of the operation
+const PIN_OK: u32 = ENUM_1;
+/// The unlock command. It is not in the image in clear: it can only be
+/// computed from a signature that recorded both steps.
+const UNLOCK: Sealed = FlowSig::seal(&[PAID, PIN_OK], 0x3CA5_96C3);
+
+static STORED_PIN: SecBytes<4> = SecBytes::new(*b"1234");
+
+fn write_lock_register(_command: u32) { /* ... */ }
+
+fn check_pin(tries: &mut SecU32, pin: &[u8]) {
+    let mut flow = FlowSig::new();
+    tries.eq(0).assert_false(); // no tries left: refuse
+    tries.dec(); // the attempt is paid for before the compare
+    flow.step(PAID);
+    let ok = STORED_PIN.eq_bytes(pin); // constant time, returns a GsBool
+    flow.grant(PIN_OK, ok);
+    gs_if!((ok) {
+        write_lock_register(flow.unseal(UNLOCK));
+        tries.set(3);
+    } else {
+        ok.assert_false(); // a valid refusal, or it is an attack
+    });
+}
 
 set_glitch_handler(reaction);
-
-let mut tries = SecU32::new(0);
-tries.inc(); // count the attempt before comparing
-
-// Accumulate the decision in a hardened boolean: it never becomes a
-// plain `bool`.
-let mut ok = GsBool::TRUE;
-ok &= tries.le(&MAX_TRIES); // hardened ordering comparison
-ok &= ct::eq(b"1234", b"1234"); // constant time, dual-domain
-
-gs_if!((ok) {
-    ok.assert_true(); // re-assert at the point of use
-    // unlock();
-} else {
-    // reject();
-});
+let mut tries = SecU32::new(3);
+check_pin(&mut tries, b"1234");
 ```
+
+Three things carry the protection here, and none of them is a repeated
+check:
+
+* the decision `ok` is never a plain `bool`;
+* the try counter is decremented before the comparison, so interrupting
+  the check costs the attacker an attempt;
+* the action does not trust that the checks ran. A fault that jumps
+  straight to `write_lock_register` finds a signature without the steps:
+  [`FlowSig::unseal`] reports it, and the word it returns is not the
+  unlock command.
 
 ## Staying in the hardened domain
 
-The protection only holds while values stay hardened. Three conveniences
-leave it, and each is a single point of failure again:
+The protection only holds while values stay hardened. Each of these
+leaves it and is a single point of failure again:
 
-* `GsBool == GsBool` is a plain comparison (use [`GsBool::equals`], or
-  gate with `assert_true` / [`gs_if!`]);
-* [`GsBool::is_true`] returns a plain `bool`;
-* a plain `bool` entering the domain is one too: prefer comparisons that
-  already return a [`GsBool`], and at run time use `GsBool::from(b)`
-  (`GsBool::from_bool` is for constants);
-* `get()` on a secure value returns a plain integer (use `lt` / `le` /
-  `eq_plain` / [`range_check`] and friends, which return a [`GsBool`]).
-
-[`gs_if!`] accepts a `GsBool` condition directly, which is the preferred
-form. With a plain `bool` condition it evaluates the expression twice, but
-both evaluations are the same computation on the same inputs: it catches
-one glitched compare, not a corrupted input.
-
-Checks placed before a sensitive action cannot catch a fault that jumps
-straight into the action. Make the action re-verify what the checks
-established: consume the armed token ([`CallStack::disarm_verify`]) and
-re-assert the decision inside the sensitive function.
+* `GsBool == GsBool` is a plain comparison, and [`GsBool::is_true`]
+  returns a plain `bool`: branch with [`gs_if!`] on the [`GsBool`] itself;
+* `get()` on a secure value returns a plain integer: compare with `eq` /
+  `lt` / `le` / `in_range`, which return a [`GsBool`];
+* a candidate in a plain buffer is unprotected until it is compared: where
+  you can, build it with [`SecBytes::from_fn`] at the place the bytes
+  enter the device.
 
 ## How it works
 
@@ -169,14 +181,8 @@ Two mutually exclusive ways to provide it:
 
 ## Cargo features
 
-Both are off by default and meant to be enabled by the application crate
-only.
-
-* `link-handler`: link-time glitch handler, see above.
-* `unwind`: for hosted builds with `panic = "unwind"` (links `std`). The
-  drop guards ([`CallGuard`], [`Counted`]) then skip their check while a
-  panic is unwinding, instead of triggering a second time. Without it they
-  always check, which is what an embedded `panic = "abort"` build wants.
+* `link-handler`: link-time glitch handler, see above. Off by default,
+  to be enabled by the application crate only.
 
 ## Evidence
 
@@ -200,25 +206,32 @@ not a substitute for testing on your hardware.
 
 ## Differences from the C library
 
-* Free functions on `gs_*` types become methods: `gs_u32_add(&d, &a, &b)`
-  is `let d = &a + &b` (or `a.add(&b)`), `gs_bool_and(a, b)` is `a & b`.
+This is a port of the ideas, not of the API surface: it was reduced to
+what measured as worth its cost on compiled Rust code.
+
+* Free functions on `gs_*` types become methods and operators:
+  `gs_bool_and(a, b)` is `a & b`, `gs_u32_add(&d, &d, &a)` is `d += &a`.
 * `GS_IF` / `GS_ELSE` / `GS_ENDIF` become the [`gs_if!`] macro, which is
-  an expression and also accepts a `GsBool`.
-* The call stack, the flow signature and the jitter generator are values
-  you own ([`CallStack`], [`FlowSig`], [`Jitter`]) instead of global
-  state, so there are no `GS_ENABLE_*` switches: what you do not use is
-  not linked. The call-stack depth is a const generic (default 16).
+  an expression and takes a `GsBool`.
+* The flow signature is a value you own ([`FlowSig`]) instead of global
+  state, and it also carries decisions ([`FlowSig::grant`]) and releases
+  the word a sensitive action needs ([`FlowSig::unseal`]).
 * `gs_ct_memcmp` is [`ct::eq`] on slices; slices of different lengths
   compare unequal.
 * Upstream's weak-symbol handler override is the `link-handler` feature.
-* One reason code is added to upstream's nine: [`Reason::State`], for
-  [`SecState`] violations.
-* Additions that upstream does not have (several come from its
-  `SUGGESTIONS.md`): ordering comparisons, [`range_check`],
-  plain-operand arithmetic, 64-bit and pointer-sized secure values, dual
-  copies, [`SecState`], [`counted`], the call guard, the byte-string
-  constant-time functions, and a second bank of sixteen secure constants
-  (`consts::ENUM_16` … `ENUM_31`, generated by this port).
+* One reason code is added to upstream's nine: [`Reason::State`].
+* **Not ported, or removed after measurement:** the call stack with
+  function IDs and armed tokens, the secure switch, the jitter generator,
+  8- and 16-bit secure values, and binary arithmetic on secure values
+  (only the assigning forms remain). In the campaign the call stack
+  closed nothing on the PIN and retry scenarios while taking more than
+  half of their run time; the numbers are in `campaign/README.md`. If
+  you need them, use the C library or version 0.1 of this crate.
+* **Added:** ordering comparisons and `in_range`, 64-bit and
+  pointer-sized secure values, [`SecBytes`], [`SecState`],
+  [`counted_fold`], the byte-string constant-time functions, and a second
+  bank of sixteen constants (`consts::ENUM_16` … `ENUM_31`, generated by
+  this port).
 
 ## Supported targets
 

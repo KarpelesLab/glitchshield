@@ -56,7 +56,7 @@ pub fn unlock() {
 
 /// Write `word` to the action register: the protected action when the
 /// caller supplies the command word itself, typically unsealed from its
-/// decision (`GsBool::unseal`), so that the word is nowhere in the image.
+/// flow signature (`FlowSig::unseal`), so that the word is nowhere in the image.
 /// Anything but a known action word is a bus error.
 #[inline(always)]
 pub fn unlock_with(word: u32) {
@@ -140,7 +140,7 @@ pub fn report_locked() {
 
 /// Write `word` to the status register: the "wrong PIN" report when the
 /// caller supplies the status word itself, typically unsealed from the
-/// path that leads to the refusal (`Permit::unseal`), so that the word is
+/// path that leads to the refusal (`FlowSig::unseal`), so that the word is
 /// nowhere in the image. Any other word says nothing.
 #[inline(always)]
 pub fn report_with(word: u32) {

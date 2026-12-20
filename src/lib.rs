@@ -28,19 +28,6 @@
 //!   plain one-bit comparison again), record the decision in a
 //!   [`FlowSig`] and let the protected action take what it needs from
 //!   the signature with [`FlowSig::unseal`].
-//!
-//! [`CallStack`]: #
-//! [`GsBool::equals`]: #
-//! [`Jitter`]: #
-//! [`range_check`]: #
-//! [`SecU8`]: #
-//! [`SecU32Dual`]: #
-//! [`counted`]: #
-//! [`Counted`]: #
-//! [`SecSwitch`]: #
-//! [`CallStack::enter`]: #
-//! [`CallStack::disarm_verify`]: #
-//! [`CallGuard`]: #
 #![no_std]
 
 #[cfg(test)]

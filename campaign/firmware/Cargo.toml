@@ -11,7 +11,11 @@ description = "Bare-metal RV32 / ARMv6-M victim firmware for the glitchshield fa
 [workspace]
 
 [dependencies]
-glitchshield = { path = "../.." }
+# Through a symlink inside this crate on purpose: cargo hashes the absolute
+# path of a dependency that lies outside the workspace root into its
+# symbol names, which changes the function order in .text, and with it the
+# fault counts, from one checkout directory to another.
+glitchshield = { path = "gs-root" }
 
 [lib]
 test = false

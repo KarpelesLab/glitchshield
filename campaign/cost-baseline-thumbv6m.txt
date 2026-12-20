@@ -13,7 +13,7 @@
 # Refresh with: --cost --arch all --write-cost-baseline campaign/cost-baseline.txt
 # Measured with rustc 1.100.0 (0ef1bc386 2026-11-09) for thumbv6m-none-eabi.
 
-pin_protected_basic 0 text = 2410
+pin_protected_basic 0 text = 2414
 pin_protected_basic 0 ram = 8
 pin_protected_basic 0 stack = 348
 pin_protected_basic 0 insns = 2307
@@ -54,7 +54,7 @@ pin_protected_basic s+lto stack = 136
 pin_protected_basic s+lto insns = 544
 pin_protected_basic s+lto cycles = 910
 
-pin_protected 0 text = 3202
+pin_protected 0 text = 3206
 pin_protected 0 ram = 8
 pin_protected 0 stack = 272
 pin_protected 0 insns = 2683
@@ -95,7 +95,7 @@ pin_protected s+lto stack = 128
 pin_protected s+lto insns = 461
 pin_protected s+lto cycles = 753
 
-retry_protected 0 text = 4076
+retry_protected 0 text = 4080
 retry_protected 0 ram = 8
 retry_protected 0 stack = 272
 retry_protected 0 insns = 4040
