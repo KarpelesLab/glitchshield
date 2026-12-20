@@ -421,6 +421,27 @@ macro_rules! secure_value {
                 Self::from_halves(r, cr)
             }
 
+            /// Value half without verification, for a caller that has
+            /// just checked the value with a hardened comparison.
+            #[allow(dead_code)] // not used at every width
+            #[inline(always)]
+            pub(crate) fn peek(&self) -> $vt {
+                self.lo()
+            }
+
+            /// In-place signature step `rotl(self, 5) ^ plain`, as one
+            /// dual-domain computation (`!(rotl(!v, 5) ^ !p)` on the
+            /// complements) and one verified store.
+            #[allow(dead_code)] // not used at every width
+            pub(crate) fn fold_in(&mut self, plain: $vt) {
+                let (r, cr) = self.compute(
+                    Self::plain_operand(plain),
+                    |va, p| va.rotate_left(5) ^ p,
+                    |ca, cp| !(ca.rotate_left(5) ^ cp),
+                );
+                self.store_halves(r, cr);
+            }
+
             /// Wrapping in-place increment.
             pub fn inc(&mut self) {
                 // !(a+1) = !a - 1
