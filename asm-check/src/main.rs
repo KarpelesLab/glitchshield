@@ -284,6 +284,20 @@ fn evaluate(check: &Check, arch: Arch, m: &Metrics) -> Result<(), String> {
                 ))
             }
         }
+        Check::NoSelectBranch => {
+            if m.select_branches.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "a value is picked by a branch: {}",
+                    m.select_branches
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ))
+            }
+        }
         Check::On(only, check) if only == arch => evaluate(check, arch, m),
         Check::On(..) => Ok(()),
     }
@@ -337,6 +351,9 @@ fn flow_findings(m: &Metrics) -> String {
     }
     for branch in &m.data_branches {
         text.push_str(&format!("  [data-dependent: {branch}]"));
+    }
+    for branch in &m.select_branches {
+        text.push_str(&format!("  [picked by a branch: {branch}]"));
     }
     text
 }

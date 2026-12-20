@@ -41,7 +41,7 @@
 //! TOKEN.eq(u32::from_le_bytes([1, 2, 3, 4])).assert_true();
 //! ```
 
-use crate::gsbool::{GsBool, dual_masks, mask_nonzero, mask_zero};
+use crate::gsbool::{GsBool, dual_zero, mask_nonzero, mask_zero};
 use crate::handler::{Reason, glitch_trigger};
 use crate::volatile::{Volatile, barrier, read_u8};
 
@@ -230,9 +230,9 @@ fn compare(a: &[u8], b: &[u8], nb: &[u8], kind: Kind) -> GsBool {
     // Branchless materialization, one domain per accumulator (each
     // against the length of its own pass), cross-checked on the
     // materialized words.
-    dual_masks(
-        || mask_zero(diff.get() ^ equal_acc(&la)),
-        || mask_nonzero(ndiff.get() ^ equal_nacc(&lb)),
+    dual_zero(
+        || diff.get() ^ equal_acc(&la),
+        || ndiff.get() ^ equal_nacc(&lb),
         Reason::Ct,
     )
 }
@@ -442,11 +442,7 @@ fn eq_words(
         glitch_trigger(Reason::Ct);
     }
     barrier();
-    dual_masks(
-        || mask_zero(d.get() ^ EQ),
-        || mask_nonzero(nd.get() ^ !NEQ),
-        Reason::Ct,
-    )
+    dual_zero(|| d.get() ^ EQ, || nd.get() ^ !NEQ, Reason::Ct)
 }
 
 /// Branchless 32-bit equality with the same dual-domain cross-check.
@@ -580,14 +576,14 @@ pub fn eq_u64(a: u64, b: u64) -> GsBool {
         glitch_trigger(Reason::Ct);
     }
     barrier();
-    dual_masks(
+    dual_zero(
         || {
             let d = d.get() ^ EQ64;
-            mask_zero((d as u32) | ((d >> 32) as u32))
+            (d as u32) | ((d >> 32) as u32)
         },
         || {
             let nd = nd.get() ^ !NEQ64;
-            mask_nonzero((nd as u32) | ((nd >> 32) as u32))
+            (nd as u32) | ((nd >> 32) as u32)
         },
         Reason::Ct,
     )

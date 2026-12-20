@@ -18,7 +18,9 @@
 //! * `eq` / `neq` / `lt` / `le` / `gt` / `ge` (and their `*_plain`
 //!   variants) perform the comparison twice, the second time on the
 //!   complemented halves (`a < b` is evaluated as `!a > !b`), and
-//!   cross-check the two decisions.
+//!   cross-check the two decisions. No comparison instruction decides:
+//!   an equality is the zero test of a difference, an ordering the
+//!   borrow of a subtraction, both turned into masks by arithmetic.
 //! * `range_check` / `in_range` / `in_range_sec` are the canonical
 //!   overflow-safe bounds check, evaluated in both domains.
 //! * Arithmetic and bit operations (with a protected or a plain right-hand
@@ -35,9 +37,11 @@
 use core::fmt;
 use core::ops;
 
-use crate::gsbool::{GsBool, assert_bool, dual_decision};
+use crate::gsbool::{
+    GsBool, assert_bool, dual_mask, dual_nonzero, dual_select, dual_zero, sel_complement, sel_value,
+};
 use crate::handler::{Reason, glitch_trigger};
-use crate::volatile::{Volatile, barrier};
+use crate::volatile::{Volatile, barrier, opaque};
 
 /// Double-width storage word of [`SecUsize`].
 #[cfg(target_pointer_width = "16")]
@@ -48,6 +52,15 @@ type UsizeStore = u64;
 /// Double-width storage word of [`SecUsize`].
 #[cfg(target_pointer_width = "64")]
 type UsizeStore = u128;
+
+/// Type on which the orderings of [`SecUsize`] subtract: its upper half
+/// (32 bits at least) is the borrow.
+#[cfg(not(target_pointer_width = "64"))]
+type UsizeWide = u64;
+/// Type on which the orderings of [`SecUsize`] subtract: its upper half
+/// is the borrow.
+#[cfg(target_pointer_width = "64")]
+type UsizeWide = u128;
 
 /// Hardened, overflow-safe range check on plain `usize` operands: is the
 /// access `[addr, addr + size)` inside the region `[base, base + limit)`?
@@ -70,7 +83,7 @@ pub fn range_check(addr: usize, size: usize, base: usize, limit: usize) -> GsBoo
 }
 
 macro_rules! secure_value {
-    ($(#[$doc:meta])* $name:ident, $dual:ident, $vt:ty, $st:ty) => {
+    ($(#[$doc:meta])* $name:ident, $dual:ident, $vt:ty, $st:ty, $wt:ty) => {
         $(#[$doc])*
         ///
         /// `get()` returns a plain integer, which is one bit-flip away
@@ -208,21 +221,73 @@ macro_rules! secure_value {
                 (p.get(), np.get())
             }
 
+            /// A difference folded to 32 bits: zero iff `x` is.
+            #[inline(always)]
+            fn fold(x: $vt) -> u32 {
+                let w = x as u64;
+                (w as u32) | ((w >> 32) as u32)
+            }
+
+            /// All-ones if `a < b`, zero otherwise, without a
+            /// comparison: the borrow of `a - b`, which is the upper
+            /// half of the same subtraction made on a wider type. Pure
+            /// arithmetic on every target (`subs` / `sbcs` on Thumb-1,
+            /// where a comparison turned into a mask is a branch and two
+            /// constants shared by both domains).
+            // LEVEL: standard
+            #[inline(always)]
+            fn below(a: $vt, b: $vt) -> u32 {
+                let d = (a as $wt).wrapping_sub(b as $wt);
+                opaque((d >> (<$wt>::BITS / 2)) as u32)
+            }
+
+            /// Dual-domain equality with the halves of a right-hand
+            /// side: `value ^ rhs` must be zero in the value domain,
+            /// `complement ^ !rhs` in the complement domain. Each
+            /// difference is computed twice, from fresh volatile reads
+            /// (see `dual_zero`).
+            #[inline(always)]
+            fn decide_eq(&self, (vb, cb): ($vt, $vt)) -> GsBool {
+                self.verify();
+                dual_zero(
+                    || Self::fold(self.lo() ^ vb),
+                    || Self::fold(self.hi() ^ cb),
+                    Reason::SecVal,
+                )
+            }
+
+            /// Dual-domain inequality, as [`decide_eq`](Self::decide_eq).
+            #[inline(always)]
+            fn decide_neq(&self, (vb, cb): ($vt, $vt)) -> GsBool {
+                self.verify();
+                dual_nonzero(
+                    || Self::fold(self.lo() ^ vb),
+                    || Self::fold(self.hi() ^ cb),
+                    Reason::SecVal,
+                )
+            }
+
             /// Dual-domain decision: `value` on the value halves,
             /// `complement` (the equivalent predicate on complemented
-            /// operands) on the complement halves, then cross-check.
+            /// operands) on the complement halves, then cross-check. The
+            /// predicates return a mask (all-ones for "true").
             #[inline(always)]
             fn decide(
                 &self,
                 (vb, cb): ($vt, $vt),
-                value: impl FnOnce($vt, $vt) -> bool,
-                complement: impl FnOnce($vt, $vt) -> bool,
+                value: impl Fn($vt, $vt) -> u32,
+                complement: impl Fn($vt, $vt) -> u32,
             ) -> GsBool {
                 self.verify();
-                dual_decision(
+                // (`inline(always)`: the closures are called twice, and
+                // when optimizing for size each would otherwise become
+                // a function of its own, with its operands in memory.)
+                dual_mask(
+                    #[inline(always)]
                     || value(self.lo(), vb),
                     // fresh volatile read, complement half; runs once the
                     // value-domain result is stored
+                    #[inline(always)]
                     || complement(self.hi(), cb),
                     Reason::SecVal,
                 )
@@ -230,22 +295,22 @@ macro_rules! secure_value {
 
             /// Hardened equality of two protected values.
             pub fn eq(&self, other: &Self) -> GsBool {
-                self.decide(Self::sec_operand(other), |a, b| a == b, |ca, cb| ca == cb)
+                self.decide_eq(Self::sec_operand(other))
             }
 
             /// Hardened inequality of two protected values.
             pub fn neq(&self, other: &Self) -> GsBool {
-                self.decide(Self::sec_operand(other), |a, b| a != b, |ca, cb| ca != cb)
+                self.decide_neq(Self::sec_operand(other))
             }
 
             /// Hardened equality with a plain value.
             pub fn eq_plain(&self, plain: $vt) -> GsBool {
-                self.decide(Self::plain_operand(plain), |a, b| a == b, |ca, cb| ca == cb)
+                self.decide_eq(Self::plain_operand(plain))
             }
 
             /// Hardened inequality with a plain value.
             pub fn neq_plain(&self, plain: $vt) -> GsBool {
-                self.decide(Self::plain_operand(plain), |a, b| a != b, |ca, cb| ca != cb)
+                self.decide_neq(Self::plain_operand(plain))
             }
 
             /// Hardened `self == 0`.
@@ -267,13 +332,27 @@ macro_rules! secure_value {
                 (l, nl): ($vt, $vt),
                 reason: Reason,
             ) -> GsBool {
-                dual_decision(
-                    || (a >= b) & (s <= l) & (a.wrapping_sub(b) <= l.wrapping_sub(s)),
+                // Each ordering is a borrow (`below`), and the three
+                // conditions hold when none of the opposite orderings
+                // does. One estimate per domain: the "no" field of the
+                // selector is the complement of the "yes" field (a
+                // second evaluation would be three more subtractions
+                // per domain).
+                dual_select(
                     || {
-                        (na <= nb)
-                            & (ns >= nl)
-                            & (na.wrapping_sub(nb).wrapping_sub(1)
-                                >= nl.wrapping_sub(ns).wrapping_sub(1))
+                        let yes = !(Self::below(a, b)
+                            | Self::below(l, s)
+                            | Self::below(l.wrapping_sub(s), a.wrapping_sub(b)));
+                        sel_value(yes, !yes)
+                    },
+                    || {
+                        let yes = !(Self::below(nb, na)
+                            | Self::below(ns, nl)
+                            | Self::below(
+                                na.wrapping_sub(nb).wrapping_sub(1),
+                                nl.wrapping_sub(ns).wrapping_sub(1),
+                            ));
+                        sel_complement(yes, !yes)
                     },
                     reason,
                 )
@@ -551,10 +630,15 @@ macro_rules! secure_value {
 
         // `a OP b` in the value domain is `!a REV !b` in the complement
         // domain.
-        secure_value!(@cmp $name, $vt, lt, lt_plain, "<", |a, b| a < b, |ca, cb| ca > cb);
-        secure_value!(@cmp $name, $vt, le, le_plain, "<=", |a, b| a <= b, |ca, cb| ca >= cb);
-        secure_value!(@cmp $name, $vt, gt, gt_plain, ">", |a, b| a > b, |ca, cb| ca < cb);
-        secure_value!(@cmp $name, $vt, ge, ge_plain, ">=", |a, b| a >= b, |ca, cb| ca <= cb);
+        // (`below(x, y)` is the mask of `x < y`.)
+        secure_value!(@cmp $name, $vt, lt, lt_plain, "<",
+            |a, b| Self::below(a, b), |ca, cb| Self::below(cb, ca));
+        secure_value!(@cmp $name, $vt, le, le_plain, "<=",
+            |a, b| !Self::below(b, a), |ca, cb| !Self::below(ca, cb));
+        secure_value!(@cmp $name, $vt, gt, gt_plain, ">",
+            |a, b| Self::below(b, a), |ca, cb| Self::below(ca, cb));
+        secure_value!(@cmp $name, $vt, ge, ge_plain, ">=",
+            |a, b| !Self::below(a, b), |ca, cb| !Self::below(cb, ca));
 
         /// Two independent copies of a
         #[doc = concat!("[`", stringify!($name), "`]")]
@@ -666,7 +750,7 @@ macro_rules! secure_value {
                 let r1 = self.a.eq(other);
                 barrier();
                 let (v, c) = $name::sec_operand(other);
-                let r2 = self.b.decide((c, v), |a, b| a == b, |ca, cb| ca == cb);
+                let r2 = self.b.decide_eq((c, v));
                 assert_bool(r1.equals(r2), Reason::SecVal);
                 r1.and(r2)
             }
@@ -795,14 +879,16 @@ secure_value!(
     SecU8,
     SecU8Dual,
     u8,
-    u16
+    u16,
+    u64
 );
 secure_value!(
     /// Integrity-protected `u16`, stored as `value | !value << 16` in a `u32`.
     SecU16,
     SecU16Dual,
     u16,
-    u32
+    u32,
+    u64
 );
 secure_value!(
     /// Integrity-protected `u32`, stored as `value | !value << 32` in a `u64`.
@@ -829,6 +915,7 @@ secure_value!(
     SecU32,
     SecU32Dual,
     u32,
+    u64,
     u64
 );
 secure_value!(
@@ -845,6 +932,7 @@ secure_value!(
     SecU64,
     SecU64Dual,
     u64,
+    u128,
     u128
 );
 secure_value!(
@@ -864,7 +952,8 @@ secure_value!(
     SecUsize,
     SecUsizeDual,
     usize,
-    UsizeStore
+    UsizeStore,
+    UsizeWide
 );
 
 #[cfg(test)]

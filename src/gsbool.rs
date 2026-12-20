@@ -4,7 +4,7 @@ use core::fmt;
 use core::ops;
 
 use crate::handler::{Reason, glitch_trigger};
-use crate::volatile::{Volatile, barrier};
+use crate::volatile::{Volatile, barrier, opaque};
 
 const TRUE: u32 = 0xF692_3C8A;
 const FALSE: u32 = 0x72A7_D88C;
@@ -12,22 +12,37 @@ const UNKNOWN: u32 = 0x7558_5125;
 /// Difference of the two encodings: `x ^ DELTA` swaps `TRUE` and `FALSE`.
 const DELTA: u32 = TRUE ^ FALSE;
 
-/// All-ones if `x` is zero, zero otherwise, without a comparison.
+/// All-ones if `x` is zero, zero otherwise: the top bit of
+/// `(x - 1) & !x`, spread over the word.
 ///
 /// The crate never turns a decision into a hardened constant with a
 /// branch: `if d { TRUE } else { FALSE }` compiles to "branch, load
 /// FALSE, jump, load TRUE", where skipping the jump or inverting the
 /// branch yields a clean `TRUE`. The encodings are selected
-/// arithmetically from a full-width mask instead (see [`dual_masks`]).
+/// arithmetically from full-width masks instead (see [`dual_select`]).
+///
+/// The masks themselves are pure arithmetic as well, on every target.
+/// The two value barriers are what keeps them so: without the first the
+/// optimizer reads the expression as the comparison `x == 0`, without the
+/// second it reads `mask & constant` as a selection between two
+/// constants, and a target without a flag-to-register instruction
+/// (Thumb-1) then gets "compare, branch, move one of two registers", with
+/// "zero" and "all ones" materialized once for both domains of a
+/// decision (one flipped register number made both domains agree).
+// LEVEL: standard
 #[inline(always)]
-pub(crate) const fn mask_zero(x: u32) -> u32 {
-    ((x | x.wrapping_neg()) >> 31).wrapping_sub(1)
+pub(crate) fn mask_zero(x: u32) -> u32 {
+    opaque(((opaque(x.wrapping_sub(1) & !x) as i32) >> 31) as u32)
 }
 
-/// All-ones if `x` is not zero, zero otherwise, without a comparison.
+/// All-ones if `x` is not zero, zero otherwise: the top bit of `x | -x`,
+/// spread over the word. Deliberately another formula than
+/// [`mask_zero`]: where both are used on the same question, they are two
+/// estimates that one fault does not move together.
+// LEVEL: standard
 #[inline(always)]
-pub(crate) const fn mask_nonzero(x: u32) -> u32 {
-    0u32.wrapping_sub((x | x.wrapping_neg()) >> 31)
+pub(crate) fn mask_nonzero(x: u32) -> u32 {
+    opaque(((opaque(x | x.wrapping_neg()) as i32) >> 31) as u32)
 }
 
 /// A hardened boolean, stored on 32 bits.
@@ -174,10 +189,8 @@ impl GsBool {
         // pass keeps its own (inverted) immediates.
         let nc = Volatile::new(!c.get());
         barrier();
-        // selector, masked like the ones of `dual_masks`
-        let sel = Volatile::new(mask_zero(nc.get() ^ !TRUE) ^ SEL_F);
-        barrier();
-        let canon = Volatile::new(!FALSE ^ ((sel.get() ^ SEL_F) & DELTA));
+        // re-encoded from an arithmetic mask (see `mask_zero`): no branch
+        let canon = Volatile::new(!FALSE ^ (mask_zero(nc.get() ^ !TRUE) & DELTA));
         barrier();
         if nc.get() != canon.get() {
             glitch_trigger(Reason::Bool);
@@ -494,46 +507,67 @@ pub(crate) fn encode_bool_complement(b: bool) -> u32 {
     !TRUE ^ ((sel.get() ^ SEL_F) & DELTA)
 }
 
-/// Turn a decision computed twice (once in the value domain, once in the
-/// complement domain) into a `GsBool`, cross-checking the two results.
-///
-/// Neither decision is ever branched on: each is widened to a mask and
-/// selects its encoding arithmetically (see [`dual_masks`]). The two
-/// closures are run one after the other, the first result being stored
-/// before the second computation starts.
-#[inline(always)]
-pub(crate) fn dual_decision(
-    value_domain: impl FnOnce() -> bool,
-    complement_domain: impl FnOnce() -> bool,
-    reason: Reason,
-) -> GsBool {
-    dual_masks(
-        || 0u32.wrapping_sub(value_domain() as u32),
-        || (complement_domain() as u32).wrapping_sub(1),
-        reason,
-    )
-}
-
-/// Masks of the two selectors: a selector is stored XORed with its mask,
-/// so that neither `0` nor `!0` (what a load from the wrong place most
-/// likely returns) selects a valid encoding. Each mask has some of the
-/// bits of `DELTA` set and some clear.
+/// Masks of the selectors of a plain `bool` ([`encode_bool`]): the
+/// selector is stored XORed with its mask, so that neither `0` nor `!0`
+/// (what a load from the wrong place most likely returns) selects a valid
+/// encoding. Each mask has some of the bits of `DELTA` set and some clear.
 const SEL_T: u32 = 0x5AC3_3CA5;
 const SEL_F: u32 = 0xA53C_C35A;
 const _: () = assert!(SEL_T & DELTA != 0 && !SEL_T & DELTA != 0);
 const _: () = assert!(SEL_F & DELTA != 0 && !SEL_F & DELTA != 0);
 
-/// Materialize a decision from two independently computed masks:
-/// `if_true` returns all-ones when the value domain says "true" (zero
-/// otherwise), `if_false` returns all-ones when the complement domain
-/// says "false" (zero otherwise).
+// ------------------------------------------------------------ selectors
+//
+// A decision is materialized from a SELECTOR: one word made of two
+// half-width fields, one for "yes" and one for "no", exactly one of which
+// is set. The two domains use opposite layouts:
+//
+//                    yes          no
+//   value domain     0x0000FFFF   0xFFFF0000
+//   complement       0xFFFF0000   0x0000FFFF
+//
+// `0` and `!0` are not selectors, and neither is a word with a partial
+// field: all of them select a word that is no encoding, which `finish`
+// refuses. The two fields are filled from two ESTIMATES of the same
+// question (two masks, computed separately, by different formulas where
+// the question allows it, each from its own read of the operands): a
+// fault that moves one estimate leaves an invalid selector, not the
+// opposite decision.
+
+/// The half-width fields of a selector.
+const SEL_HI: u32 = 0xFFFF_0000;
+const SEL_LO: u32 = 0x0000_FFFF;
+// Each field must move the encoding: `DELTA` has bits in both.
+const _: () = assert!(DELTA & SEL_HI != 0 && DELTA & SEL_LO != 0);
+/// What a value-domain selector is applied to: `MIX_V ^ (sel & DELTA)` is
+/// `TRUE` for "yes" and `FALSE` for "no". Neither encoding itself.
+const MIX_V: u32 = FALSE ^ (DELTA & SEL_HI);
+/// Same for the complement domain: `!TRUE` for "yes", `!FALSE` for "no".
+const MIX_C: u32 = !TRUE ^ (DELTA & SEL_HI);
+const _: () = assert!(MIX_V ^ (SEL_LO & DELTA) == TRUE && MIX_V ^ (SEL_HI & DELTA) == FALSE);
+const _: () = assert!(MIX_C ^ (SEL_HI & DELTA) == !TRUE && MIX_C ^ (SEL_LO & DELTA) == !FALSE);
+
+/// Value-domain selector from two estimates: `yes` is all-ones when the
+/// answer is "true", `no` is all-ones when it is "false".
+#[inline(always)]
+pub(crate) fn sel_value(yes: u32, no: u32) -> u32 {
+    (no << 16) | (yes >> 16)
+}
+
+/// Complement-domain selector from two estimates (the other layout).
+#[inline(always)]
+pub(crate) fn sel_complement(yes: u32, no: u32) -> u32 {
+    (yes << 16) | (no >> 16)
+}
+
+/// Materialize a decision from two independently computed selectors (see
+/// above): `value` returns the selector of the value domain, `complement`
+/// the one of the complement domain.
 ///
-/// * The value-domain result is `FALSE ^ (if_true & DELTA)`, the
-///   complement-domain result is `!TRUE ^ (if_false & DELTA)`: no branch,
-///   and `TRUE` is never loaded as a constant. Each mask is read back from
-///   its own volatile slot, so the optimizer cannot recognise the
-///   selection and turn it back into a conditional jump.
-/// * The value-domain word is computed and stored before `if_false` is
+/// * The value-domain result is `MIX_V ^ (selector & DELTA)`, the
+///   complement-domain result `MIX_C ^ (selector & DELTA)`: no branch,
+///   and neither `TRUE` nor `FALSE` is ever loaded as a constant.
+/// * The value-domain word is computed and stored before `complement` is
 ///   even called, so the two computations are not interleaved: one
 ///   corrupted instruction cannot touch both.
 /// * The cross-checks run on the two **materialized** words, after they
@@ -543,19 +577,99 @@ const _: () = assert!(SEL_F & DELTA != 0 && !SEL_F & DELTA != 0);
 ///   checks themselves are skipped, two results that disagree give an
 ///   invalid `GsBool`, not the result of one of them.
 #[inline(always)]
-pub(crate) fn dual_masks(
-    if_true: impl FnOnce() -> u32,
-    if_false: impl FnOnce() -> u32,
+pub(crate) fn dual_select(
+    value: impl FnOnce() -> u32,
+    complement: impl FnOnce() -> u32,
     reason: Reason,
 ) -> GsBool {
-    let st = Volatile::new(if_true() ^ SEL_T);
+    let r = Volatile::new(MIX_V ^ (value() & DELTA));
     barrier();
-    let r = Volatile::new(FALSE ^ ((st.get() ^ SEL_T) & DELTA));
-    barrier();
-    let sf = Volatile::new(if_false() ^ SEL_F);
-    barrier();
-    let nr = Volatile::new(!TRUE ^ ((sf.get() ^ SEL_F) & DELTA));
+    let nr = Volatile::new(MIX_C ^ (complement() & DELTA));
     finish_with(&r, &nr, reason)
+}
+
+/// Hardened "is it zero?", asked in both domains: `x` yields the word of
+/// the value domain, `nx` the one of the complement domain, and both are
+/// zero when the answer is "true" (a difference, an accumulator XORed
+/// with its expected value).
+///
+/// Each closure is called **twice**, and each call must read its
+/// operands again: the first call feeds one estimate, the second one the
+/// other.
+#[inline(always)]
+pub(crate) fn dual_zero(x: impl Fn() -> u32, nx: impl Fn() -> u32, reason: Reason) -> GsBool {
+    dual_select(
+        || {
+            let no = mask_nonzero(x());
+            // LEVEL: max. The second estimate, from a second read and by
+            // the other formula: one skipped instruction in a mask
+            // computation gives an invalid selector instead of the
+            // opposite mask, so that one skip in each domain (model e) no
+            // longer agrees on TRUE. Without it: `sel_value(!no, no)`.
+            // About 5 instructions per domain.
+            let yes = mask_zero(x());
+            sel_value(yes, no)
+        },
+        || {
+            let yes = mask_zero(nx());
+            // LEVEL: max, as above.
+            let no = mask_nonzero(nx());
+            sel_complement(yes, no)
+        },
+        reason,
+    )
+}
+
+/// Hardened "is it non-zero?": [`dual_zero`] with the roles of the two
+/// estimates exchanged.
+#[inline(always)]
+pub(crate) fn dual_nonzero(x: impl Fn() -> u32, nx: impl Fn() -> u32, reason: Reason) -> GsBool {
+    dual_select(
+        || {
+            let yes = mask_nonzero(x());
+            // LEVEL: max, see `dual_zero`.
+            let no = mask_zero(x());
+            sel_value(yes, no)
+        },
+        || {
+            let no = mask_zero(nx());
+            // LEVEL: max, see `dual_zero`.
+            let yes = mask_nonzero(nx());
+            sel_complement(yes, no)
+        },
+        reason,
+    )
+}
+
+/// Hardened decision from a predicate that is already a mask (all-ones
+/// for "true", zero for "false"; an ordering computed as a borrow, for
+/// instance): `value` in the value domain, `complement` the equivalent
+/// predicate on the complemented operands.
+///
+/// Each closure is called **twice** and must read its operands again: the
+/// "no" estimate is the complement of the second evaluation.
+#[inline(always)]
+pub(crate) fn dual_mask(
+    value: impl Fn() -> u32,
+    complement: impl Fn() -> u32,
+    reason: Reason,
+) -> GsBool {
+    dual_select(
+        || {
+            let yes = value();
+            // LEVEL: max. Second evaluation, see `dual_zero`. Without
+            // it: `sel_value(yes, !yes)`.
+            let no = !value();
+            sel_value(yes, no)
+        },
+        || {
+            let no = !complement();
+            // LEVEL: max, as above.
+            let yes = complement();
+            sel_complement(yes, no)
+        },
+        reason,
+    )
 }
 
 /// [`finish_with`] for the logical operators ([`Reason::Bool`]).
@@ -747,11 +861,32 @@ mod tests {
             assert_eq!(mask_zero(x), 0);
             assert_eq!(mask_nonzero(x), u32::MAX);
         }
-        for (v, c) in [(true, true), (false, false)] {
-            assert_eq!(
-                dual_decision(|| v, || c, Reason::Bool),
-                GsBool::from_bool(v)
-            );
+        for x in [0u32, 1, 0x80, 0x100, 0x8000_0000, u32::MAX] {
+            let expected = GsBool::from_bool(x == 0);
+            assert_eq!(dual_zero(|| x, || x, Reason::Bool), expected);
+            assert_eq!(dual_nonzero(|| x, || x, Reason::Bool), expected.not());
+            let m = mask_zero(x);
+            assert_eq!(dual_mask(|| m, || m, Reason::Bool), expected);
+        }
+    }
+
+    #[test]
+    fn selectors() {
+        panic_on_glitch();
+        let (yes, no) = (u32::MAX, 0);
+        assert_eq!(sel_value(yes, no), SEL_LO);
+        assert_eq!(sel_value(no, yes), SEL_HI);
+        assert_eq!(sel_complement(yes, no), SEL_HI);
+        assert_eq!(sel_complement(no, yes), SEL_LO);
+        assert_eq!(dual_select(|| SEL_LO, || SEL_HI, Reason::Bool), T);
+        assert_eq!(dual_select(|| SEL_HI, || SEL_LO, Reason::Bool), F);
+        // What one wrong estimate, a word from the wrong place or a
+        // partial field selects is no encoding, in either domain.
+        for bad in [0, u32::MAX, 0x0000_00FF, 0xFFFF_FF00, 0x00FF_FF00, 1] {
+            for mix in [MIX_V, MIX_C] {
+                let word = mix ^ (bad & DELTA);
+                assert!(![TRUE, FALSE, !TRUE, !FALSE].contains(&word), "{bad:#010x}");
+            }
         }
     }
 
@@ -759,15 +894,24 @@ mod tests {
     #[should_panic(expected = "glitch: SecVal")]
     fn domains_disagree() {
         panic_on_glitch();
-        let _ = dual_decision(|| true, || false, Reason::SecVal);
+        let _ = dual_select(|| SEL_LO, || SEL_LO, Reason::SecVal);
     }
 
+    /// One estimate of the value domain moved (what one skipped
+    /// instruction in a mask computation does): "yes" and "no" at once.
+    #[test]
+    #[should_panic(expected = "glitch: Ct")]
+    fn selector_with_both_fields() {
+        panic_on_glitch();
+        let _ = dual_select(|| u32::MAX, || SEL_LO, Reason::Ct);
+    }
+
+    /// Both domains with an invalid selector: still no decision.
     #[test]
     #[should_panic(expected = "glitch: Ct")]
     fn selector_corrupted() {
         panic_on_glitch();
-        // neither all-ones nor zero: no valid encoding comes out
-        let _ = dual_masks(|| 0x0000_FFFF, || 0xFFFF_0000, Reason::Ct);
+        let _ = dual_select(|| 0, || u32::MAX, Reason::Ct);
     }
 
     #[test]
@@ -790,8 +934,7 @@ mod tests {
     fn verify_second_pass_alone() {
         fn second_pass(raw: u32) -> bool {
             let nc = !raw;
-            let sel = mask_zero(nc ^ !TRUE) ^ SEL_F;
-            nc == !FALSE ^ ((sel ^ SEL_F) & DELTA)
+            nc == !FALSE ^ (mask_zero(nc ^ !TRUE) & DELTA)
         }
         assert!(second_pass(TRUE));
         assert!(second_pass(FALSE));

@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use crate::gsbool::{GsBool, dual_masks, mask_nonzero, mask_zero};
+use crate::gsbool::{GsBool, dual_zero};
 use crate::handler::{Reason, glitch_trigger};
 use crate::volatile::{Volatile, barrier, read_u8};
 
@@ -234,9 +234,9 @@ impl<const N: usize> SecBytes<N> {
             ndiff.set((ndiff.get() & (nd as u32 | !0xFF)).wrapping_sub(ROUND));
         }
         barrier();
-        dual_masks(
-            || mask_zero(diff.get() ^ Self::EQUAL),
-            || mask_nonzero(ndiff.get() ^ Self::NEQUAL),
+        dual_zero(
+            || diff.get() ^ Self::EQUAL,
+            || ndiff.get() ^ Self::NEQUAL,
             Reason::Ct,
         )
     }

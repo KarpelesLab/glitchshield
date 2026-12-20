@@ -80,7 +80,11 @@ pub struct Metrics {
     pub stores: u32,
     /// Ordering comparisons (`<`, `<=`, ... as opposed to equality):
     /// RISC-V `slt*` and `blt`/`bge`-family branches, ARM conditional
-    /// branches and IT blocks on an ordering condition.
+    /// branches and IT blocks on an ordering condition, and the ARM
+    /// subtractions with borrow (`sbcs r0, r2` with a zero register,
+    /// `sbc r0, lr, #0`, `sbcs r0, r0`: the borrow of the subtraction
+    /// just made as a full-width mask, which is how the library computes
+    /// an ordering without a comparison; RISC-V has `sltu` for it).
     pub ordered_compares: u32,
     /// Distinct "shapes" of the guards (see [`Metrics::trigger_edges`]):
     /// the kind of test and the instructions that produced what it tests,
@@ -117,7 +121,17 @@ pub struct Metrics {
     /// Conditional branches inside a loop whose test depends on loaded
     /// data (described as `mnemonic operands`).
     pub data_branches: BTreeSet<String>,
+    /// Values picked by a branch (described as `mnemonic operands`): a
+    /// conditional branch over at most [`SELECT_ARM`] instructions
+    /// without a call that fall into its own target (`cmp; beq 1f;
+    /// mov r2, r1; 1:`), or over such an arm that jumps to where the
+    /// other arm, as short, falls (`beq 1f; sltu ..; j 2f; 1: sltu ..;
+    /// 2:`). See `Check::NoSelectBranch`.
+    pub select_branches: BTreeSet<String>,
 }
+
+/// Longest arm of a "value picked by a branch", in instructions.
+pub const SELECT_ARM: u32 = 3;
 
 impl Metrics {
     fn absorb(&mut self, other: &Metrics, weight: u32) {
@@ -141,6 +155,8 @@ impl Metrics {
         self.data_loops += weight * other.data_loops;
         self.data_branches
             .extend(other.data_branches.iter().cloned());
+        self.select_branches
+            .extend(other.select_branches.iter().cloned());
     }
 
     /// Destinations that receive both truth values of one domain as
@@ -812,6 +828,8 @@ fn is_ordered_compare(arch: Arch, insn: &Insn) -> bool {
                 insn.operands
                     .first()
                     .is_some_and(|cc| ARM_ORDERING.contains(&cc.as_str()))
+            } else if matches!(m, "sbc" | "sbcs") {
+                true
             } else {
                 m.len() == 3 && arm_cond(m, "b").is_some_and(|cc| ARM_ORDERING.contains(&cc))
             }
@@ -991,6 +1009,12 @@ struct Block {
     form: String,
     /// Contains a call to a trigger symbol.
     triggers: bool,
+    /// Instructions, terminator excluded.
+    insns: u32,
+    /// Contains a call.
+    calls: bool,
+    /// The conditional branch ending the block, as written.
+    branch: String,
     term: Term,
 }
 
@@ -1002,6 +1026,9 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
         labels: Vec::new(),
         form: String::new(),
         triggers: false,
+        insns: 0,
+        calls: false,
+        branch: String::new(),
         term: Term::Fallthrough,
     };
     let mut block = new_block();
@@ -1087,6 +1114,13 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
                         | Flow::Indirect { .. }
                         | Flow::CondIndirect
                 );
+                block.calls |= is_call;
+                if flow == Flow::None {
+                    block.insns += 1;
+                }
+                if matches!(flow, Flow::Cond(_)) {
+                    block.branch = format!("{} {}", insn.mnemonic, insn.operands.join(", "));
+                }
                 if is_call {
                     // caller-saved registers do not survive a call
                     let scratch: &[&str] = match arch {
@@ -1251,6 +1285,35 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
                 metrics.self_loops += 1;
             }
             _ => {}
+        }
+    }
+
+    // Values picked by a branch (see `Metrics::select_branches`).
+    let short = |b: &Block| b.insns <= SELECT_ARM && !b.calls && !b.triggers;
+    for (i, b) in blocks.iter().enumerate() {
+        let Term::Cond(target) = &b.term else {
+            continue;
+        };
+        let (Some(taken), Some(arm)) = (index_of(target), blocks.get(i + 1)) else {
+            continue;
+        };
+        if bound[taken] || bound[i + 1] || !short(arm) {
+            continue;
+        }
+        let picked = match &arm.term {
+            // triangle: the arm falls into the target of the branch
+            Term::Fallthrough => taken == i + 2,
+            // diamond: the arm jumps to where the other arm falls
+            Term::Jump(join) => {
+                taken == i + 2
+                    && short(&blocks[taken])
+                    && matches!(blocks[taken].term, Term::Fallthrough)
+                    && index_of(join) == Some(taken + 1)
+            }
+            _ => false,
+        };
+        if picked {
+            metrics.select_branches.insert(b.branch.clone());
         }
     }
     metrics
