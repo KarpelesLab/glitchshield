@@ -5,14 +5,17 @@ code** to instruction skips and bit flips. Nothing here is part of the
 published crate (the root `Cargo.toml` `include` list leaves this
 directory out) and nothing here is built by the root crate's `cargo test`.
 
-* `firmware/` — bare-metal RV32IMC victim images (`no_std`, `no_main`),
-  one per file in `src/bin/`, plus `selftest`, an integer workload used
-  to validate the simulator. See [Scenarios](#scenarios).
+* `firmware/` — bare-metal victim images (`no_std`, `no_main`), one per
+  file in `src/bin/`, plus `selftest`, an integer workload used to
+  validate the simulator. The same sources build for RV32IMC and for
+  ARMv6-M Thumb. See [Scenarios](#scenarios).
 * `runner/` — host program, no dependencies: a minimal ELF32 loader, an
-  RV32IMC interpreter with fault hooks, the scenarios with a native model
-  of each one, the fault models and the report.
-* `baseline.txt` — the single-fault successes known today, per image and
-  build configuration (see [The gate](#the-gate)).
+  RV32IMC interpreter and an ARMv6-M Thumb interpreter with fault hooks,
+  the scenarios with a native model of each one, the fault models and
+  the report.
+* `baseline.txt`, `baseline-thumbv6m.txt` — the single-fault successes
+  known today, per image and build configuration, one file per
+  instruction set (see [The gate](#the-gate)).
 
 The PIN programs follow `demos/pin_unprotected.c` and
 `demos/pin_protected.c` of the original GlitchShield (ZKNox, Apache-2.0).
@@ -21,8 +24,10 @@ skips whole C statements through a macro: here the unmodified release
 binary is executed and the faults hit individual instructions.
 
 **Read the numbers for what they are**: simulated faults, five chosen
-fault models, one instruction set (RV32IMC), one compiler version
-(rustc 1.100.0), a handful of small programs. See [Limits](#limits).
+fault models, two instruction sets (RV32IMC, which everything below is
+about unless it says otherwise, and ARMv6-M Thumb, in
+[its own section](#armv6-m-thumb)), one compiler version (rustc 1.100.0),
+a handful of small programs. See [Limits](#limits).
 
 ## Running it
 
@@ -49,6 +54,10 @@ cargo run --release --manifest-path campaign/runner/Cargo.toml -- \
 # simulator unit tests + the quick campaign as an integration test
 cargo test --manifest-path campaign/runner/Cargo.toml
 ```
+
+`--arch riscv32|thumbv6m|all` chooses the instruction set of the victim.
+The default is `riscv32`, and every command above is about it; see
+[ARMv6-M Thumb](#armv6-m-thumb) for the other one.
 
 `--help` lists the options (`--configs 3,s,z+lto`, `--only`, `--threads`,
 `--reg-samples`, `--pair-samples`, `--list`, `--seed`, ...). Quick mode
@@ -531,6 +540,337 @@ protects the branch, not a decision computed on unprotected values.
 * A scenario whose unprotected twin loses to no single fault is reported
   as such.
 
+## ARMv6-M Thumb
+
+Everything above is RV32IMC. The same image sources also build for
+`thumbv6m-none-eabi` (Cortex-M0: Thumb-1 only, no divide instruction, no
+conditional select), and the runner has a second interpreter for it.
+
+### Running it
+
+Needs the `thumbv6m-none-eabi` target
+(`rustup target add thumbv6m-none-eabi`).
+
+```sh
+# CI-sized run for Thumb (about 20 s on 8 cores)
+cargo run --release --manifest-path campaign/runner/Cargo.toml -- \
+    --arch thumbv6m --quick --baseline campaign/baseline-thumbv6m.txt
+
+# both instruction sets, one after the other; the Thumb baseline is
+# looked for next to the RV32 one (baseline-thumbv6m.txt)
+cargo run --release --manifest-path campaign/runner/Cargo.toml -- \
+    --arch all --quick --baseline campaign/baseline.txt
+
+# full run (about 8.5 minutes), recording the numbers
+cargo run --release --manifest-path campaign/runner/Cargo.toml -- \
+    --arch thumbv6m --write-baseline campaign/baseline-thumbv6m.txt
+```
+
+* `--arch riscv32` is the default: without `--arch` the runner does
+  exactly what it did before there was a second instruction set, and
+  does not need the Thumb target.
+* `--arch thumbv6m` without the target installed is an error (exit
+  status 2). `--arch all` then prints a `NOTICE: thumbv6m SKIPPED` line
+  and only runs RV32.
+* A baseline file belongs to one instruction set (its header names the
+  target, and the runner refuses the file of the other one).
+  `--baseline` / `--write-baseline` are the file of the `--arch` that
+  runs. With `--arch all` they are the RV32 file; the Thumb one is given
+  with `--baseline-thumb` / `--write-baseline-thumb`, and
+  `--baseline-thumb` defaults to `baseline-thumbv6m.txt` in the directory
+  of `--baseline`.
+* The exit status of `--arch all` is the worse of the two.
+* `cargo test` in `runner/` runs the Thumb quick campaign as well when
+  the target is installed.
+
+### The device and the fault models on Thumb
+
+The device is the same one: same memory map, same registers, same action
+words (`firmware/link-thumb.x` is `link.x` plus a vector table). What
+differs is the reset: a Cortex-M loads the stack pointer and the PC from
+the first two words of the flash by itself, so the reset handler is one
+`bl main` and the stack pointer set-up is not an instruction that can be
+faulted (on RV32 it is two). The run ends on `svc` (RV32: `ecall`); a
+panic is a `bkpt` (RV32: `ebreak`).
+
+| | Model | On Thumb |
+|---|---|---|
+| a, b, e | skips | one instruction is 2 bytes, or 4 for `bl` (the only 32-bit instruction that the compiler emits) |
+| c | instruction bit-flip | every bit of the 16 or 32 bits fetched. A flip in the first halfword can change the length: a 16-bit instruction that becomes a 32-bit prefix swallows the next halfword; a `bl` whose first half becomes a 16-bit instruction leaves its second half to be executed as the next instruction |
+| d | register bit-flip | every bit of `r0`..`r12` and `lr`, the 30 bits of `sp` that exist, and the four flags N, Z, C, V of the APSR: 482 faults per step (RV32: 992). The report says how many of the successes are flag flips |
+
+### Is the Thumb simulator right?
+
+`runner/src/thumb.rs` implements all of ARMv6-M (ARM DDI 0419): the
+16-bit instructions and `bl`, `msr`, `mrs`, `dsb`, `dmb`, `isb`.
+What checks it:
+
+* **Every 16-bit encoding against Unicorn.** `tools/thumb_unicorn.py
+  vectors` executes one instruction from a pseudo-random machine state
+  under Unicorn 2.1.4 (QEMU 5.0, Cortex-M0 model) and records the PC, the
+  registers, the flags and the RAM afterwards, or the fault. With eight
+  states for each of the 58 000 16-bit encodings and for 1 100 32-bit
+  ones, the simulator reproduces all 474 128 results
+  (`THUMB_VECTORS=file cargo test -- --ignored unicorn_vectors_from_file`).
+  A stratified sample of 4 200 of them is kept in
+  `runner/src/thumb_vectors.txt` and replayed by `cargo test`, which
+  does not need Unicorn.
+* **Every encoding against the LLVM disassembler.**
+  `cargo test -- --ignored llvm` assembles all 59 392 16-bit encodings and
+  1 500 32-bit ones, disassembles them with `llvm-objdump
+  --triple=thumbv6m` and compares the text with the simulator's decoder:
+  60 777 identical, 186 differences, all of them UNPREDICTABLE encodings
+  that LLVM prints and the simulator rejects (listed in the test).
+* **Unit tests** (`runner/src/tests_thumb.rs`): 133 encodings that were
+  cross-checked by hand with both `llvm-objdump` and GNU `objdump`; the
+  encodings that must be rejected (`cbz`, `it`, `movw`, `sdiv`, `b.w`,
+  ...); N, Z, C, V for `adds`/`subs`/`adcs`/`sbcs`/`cmp`/`cmn`/`rsbs` on
+  the carry and overflow edges; shifts by 0, 1, 31, 32, 33 and 255, by
+  immediate and by register; `muls`; the fourteen conditions on all
+  sixteen flag combinations; loads and stores of every width and
+  addressing mode, the alignment faults, the word-aligned PC of literal
+  loads; `push`/`pop`/`stm`/`ldm`; interworking; the special registers;
+  the three fault hooks including the length-changing bit flips.
+* **The self-test workload**, as on RV32: natively and simulated, five
+  seeds, every build configuration (about 320 000 instructions per seed
+  on Thumb). ARMv6-M has no divide instruction: the runner checks that
+  the run went through the division routines of compiler-builtins
+  (`__aeabi_uidiv`, `__aeabi_idiv`, `__aeabi_uidivmod`).
+* **Lockstep with Unicorn on the firmware.** `--trace <elf>` prints the
+  PC, the registers and the flags before every instruction of a
+  fault-free run, and `tools/thumb_unicorn.py trace` compares that with
+  the same image under Unicorn. Done for every image in the eight build
+  configurations (712 runs: the self-test on its five seeds, the others
+  on six inputs): identical, instruction for instruction, up to the end
+  of the run. (In 16 of them the firmware detects a malformed command
+  and the simulated device stops there, which plain memory under Unicorn
+  does not do.)
+* **Each image against the native model of its scenario**, on honest and
+  attacker inputs, before it is attacked, as on RV32.
+
+`qemu-system-arm` was not available; Unicorn is QEMU's CPU core.
+
+Where the simulator does not do what Unicorn's QEMU does, on purpose
+(these encodings are not in the vectors, and none of them is emitted by
+the compiler):
+
+| | Simulator | QEMU 5.0 |
+|---|---|---|
+| `cbz`/`cbnz`, `it`, `setend` | undefined: they do not exist on ARMv6-M (LLVM agrees) | executed |
+| a value with bit 0 or 1 set written to `sp` | the two bits read as zero, as the architecture says | kept |
+| `cps` with other flags than `i`; `msr`/`mrs` with `sp` or `pc` (UNPREDICTABLE) | undefined | executed |
+| `wfi`, `wfe` | the core sleeps for good (timeout) | continues |
+| flags at reset (UNKNOWN) | all clear | Z set |
+
+The other choices: no exception is ever taken (whatever would raise a
+HardFault is a crash; `svc` ends the run); every UNPREDICTABLE encoding
+with a non-zero should-be-zero field (`bx`, `blx`, `msr`, `mrs`,
+barriers) or an empty register list is undefined, which is what QEMU
+does; the reserved hints are `nop`s; unaligned word and halfword
+accesses fault, as they do on a Cortex-M0 (the RV32 simulator allows
+them).
+
+### Results on Thumb (rustc 1.100.0, 2026-12, full run)
+
+Distinct successful faults; `*` marks a sampled campaign. These numbers
+were measured on the image sources of this commit; the RV32 tables above
+are maintained separately.
+
+Single faults (a + c), **what the gate looks at**:
+
+| image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
+|----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
+| pin_unprotected      |      824 |       74 |       74 |       74 |       85 |      107 |       74 |      117 |
+| pin_protected_basic  |       52 |       18 |       18 |       18 |       12 |       14 |        5 |        8 |
+| pin_protected        |        1 |        7 |        6 |        6 |        3 |        4 |        4 |        1 |
+| gsif_only            |       59 |       10 |       10 |       10 |        8 |        9 |       10 |        7 |
+| retry_unprotected    |      223 |      123 |      124 |      124 |      124 |      120 |      124 |      124 |
+| retry_protected      |        2 |        2 |        2 |        2 |        2 |        6 |        1 |        0 |
+| fsm_unprotected      |      220 |      104 |       97 |       85 |      105 |      104 |       85 |      102 |
+| fsm_protected        |       13 |        5 |        5 |        5 |       10 |        8 |        3 |        2 |
+| bounds_unprotected   |       64 |       49 |       49 |       49 |       53 |       52 |       49 |       53 |
+| bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| loop_unprotected     |     3418 |      169 |       80 |       80 |      261 |      492 |       80 |      246 |
+| loop_protected       |      168 |      122 |        6 |        6 |       98 |      121 |        6 |        6 |
+| select_unprotected   |      137 |       59 |       64 |       64 |       60 |       59 |       64 |       60 |
+| select_protected     |       65 |       20 |       19 |       19 |       17 |       24 |       23 |       18 |
+
+Of which model a, one skipped instruction:
+
+| image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
+|----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
+| pin_unprotected      |       60 |        9 |        9 |        9 |       11 |        9 |        9 |       11 |
+| pin_protected_basic  |        0 |        2 |        2 |        2 |        1 |        1 |        1 |        1 |
+| pin_protected        |        0 |        1 |        1 |        1 |        0 |        0 |        1 |        0 |
+| gsif_only            |        5 |        1 |        1 |        1 |        0 |        1 |        1 |        0 |
+| retry_unprotected    |       21 |       12 |       12 |       12 |       12 |       11 |       12 |       12 |
+| retry_protected      |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| fsm_unprotected      |       19 |        6 |        7 |        7 |        6 |        6 |        7 |        7 |
+| fsm_protected        |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| bounds_unprotected   |        4 |        5 |        5 |        5 |        5 |        5 |        5 |        5 |
+| bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| loop_unprotected     |      285 |       34 |       11 |       11 |       42 |       48 |       11 |       30 |
+| loop_protected       |       30 |       24 |        0 |        0 |       24 |       25 |        0 |        0 |
+| select_unprotected   |       11 |        4 |        4 |        4 |        3 |        3 |        4 |        3 |
+| select_protected     |        5 |        2 |        2 |        2 |        1 |        2 |        2 |        2 |
+
+Model b, two consecutive instructions skipped:
+
+| image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
+|----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
+| pin_unprotected      |       81 |       10 |       10 |       10 |       16 |       13 |       10 |       14 |
+| pin_protected_basic  |        0 |        1 |        2 |        2 |        1 |        1 |        0 |        1 |
+| pin_protected        |        0 |        0 |        1 |        1 |        0 |        0 |        0 |        0 |
+| gsif_only            |        4 |        1 |        1 |        1 |        0 |        1 |        1 |        0 |
+| retry_unprotected    |       23 |       12 |       12 |       12 |       12 |       11 |       12 |       12 |
+| retry_protected      |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| fsm_unprotected      |       21 |        9 |        9 |        8 |        9 |        5 |        8 |        9 |
+| fsm_protected        |        0 |        2 |        2 |        2 |        2 |        2 |        2 |        2 |
+| bounds_unprotected   |        5 |        7 |        7 |        7 |        7 |        7 |        7 |        7 |
+| bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| loop_unprotected     |      381 |       44 |       10 |       10 |       39 |       58 |       10 |       28 |
+| loop_protected       |       17 |       12 |       12 |       12 |       13 |       25 |       12 |       12 |
+| select_unprotected   |       12 |        6 |        6 |        6 |        4 |        4 |        6 |        4 |
+| select_protected     |        4 |        3 |        3 |        3 |        2 |        2 |        3 |        2 |
+
+Model d, one register or flag bit flipped (on the protected images, none
+of the successes is a flag flip):
+
+| image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
+|----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
+| pin_unprotected      |     4579 |      619 |      618 |      618 |      916 |      193 |      618 |      191 |
+| pin_protected_basic  |      27* |       69 |       72 |       88 |     149* |      31* |       14 |      13* |
+| pin_protected        |      20* |      149 |       96 |      135 |     209* |      85* |      123 |      91* |
+| gsif_only            |      118 |       15 |       15 |       15 |        6 |        9 |       18 |        6 |
+| retry_unprotected    |      922 |     1205 |     1206 |     1206 |     1204 |     1214 |     1206 |     1204 |
+| retry_protected      |       6* |      55* |      42* |      36* |      99* |      36* |      44* |      39* |
+| fsm_unprotected      |      610 |      296 |      191 |      144 |      466 |      158 |      144 |      445 |
+| fsm_protected        |       3* |       1* |       1* |       1* |      10* |       5* |       0* |       0* |
+| bounds_unprotected   |      233 |      213 |      213 |      213 |      212 |      212 |      213 |      212 |
+| bounds_protected     |        0 |        0 |        0 |        0 |        0 |        0 |        0 |        0 |
+| loop_unprotected     |    23719 |       84 |       64 |       64 |      723 |      756 |       64 |      438 |
+| loop_protected       |      36* |      16* |       4* |       4* |       1* |      11* |       9* |       6* |
+| select_unprotected   |      892 |      275 |      304 |      304 |      299 |      364 |      304 |      299 |
+| select_protected     |      26* |       18 |       92 |       92 |       15 |       14 |       26 |       21 |
+
+Model e, one instruction skipped at each of two points:
+
+| image                |        0 |        1 |        2 |        3 |        s |        z |    3+lto |    s+lto |
+|----------------------|---------:|---------:|---------:|---------:|---------:|---------:|---------:|---------:|
+| pin_unprotected      |    25724 |      219 |      201 |      201 |      489 |      544 |      201 |      550 |
+| pin_protected_basic  |       8* |     514* |     535* |     530* |     255* |     294* |     262* |     253* |
+| pin_protected        |       4* |     232* |     252* |     251* |       2* |       1* |     251* |       3* |
+| gsif_only            |     1887 |       51 |       47 |       47 |        4 |       73 |       47 |        4 |
+| retry_unprotected    |     6821 |      434 |      410 |      410 |      644 |      690 |      410 |      644 |
+| retry_protected      |       3* |       0* |       1* |       1* |       2* |       0* |       0* |       0* |
+| fsm_unprotected      |     6555 |      270 |      310 |      281 |      370 |      482 |      281 |      392 |
+| fsm_protected        |      10* |       7* |       9* |       9* |       5* |       7* |       7* |       4* |
+| bounds_unprotected   |      206 |      123 |      123 |      123 |      122 |      148 |      123 |      122 |
+| bounds_protected     |        6 |        2 |        2 |        2 |        2 |        5 |        0 |        0 |
+| loop_unprotected     |  177784* |     4007 |     1450 |     1450 |     6446 |    10467 |     1450 |     4160 |
+| loop_protected       |    5150* |    8241* |      11* |      11* |    6915* |    7636* |       9* |      10* |
+| select_unprotected   |     5967 |      196 |      248 |      248 |      242 |      362 |      248 |      242 |
+| select_protected     |     871* |      832 |      752 |      752 |      394 |     1045 |      564 |      732 |
+
+The size of the campaigns at `-O3`, per input: 2 040 skips and 33 000
+instruction bit flips on `pin_protected`, 5 507 and 90 000 on
+`retry_protected`.
+
+### What the successful single faults are on Thumb
+
+Optimized configurations. The same root causes as on RV32 are there; four
+shapes are specific to Thumb-1 code.
+
+**Thumb-specific: the two domains of a decision share their constants
+(`ct::eq`, `ct::eq_distinct`; every configuration without LTO, every
+wrong PIN).** Thumb-1 has no conditional set, so each of the two masks of
+`dual_masks` (`src/gsbool.rs:551`, called from `compare`,
+`src/ct.rs:168`) is compiled to a compare, a branch and a register move,
+and the compiler materializes "all ones" and "zero" once for both:
+
+```
+movs r1, #0        ; zero            (ct.rs:179)
+mvns r0, r1        ; all ones
+cmp  r2, r3        ; value domain
+mov  r2, r0
+beq  +0
+mov  r2, r1        ; not equal: mask = 0
+...
+cmp  r3, r4        ; complement domain
+bne  +0
+mov  r0, r1
+```
+
+One flipped register number in the first conditional move (`mov r2, r1`
+-> `mov r0, r1`) leaves the value-domain mask at "equal" and at the same
+time zeroes the register from which the complement-domain mask is taken:
+both domains say `TRUE`, consistently, for any candidate. This is the one
+fault left in the library on `pin_protected`, `retry_protected` and
+`fsm_protected` (1 each, in `ct::eq_distinct`). In `ct::eq`
+(`pin_protected_basic`) skipping the `movs r1, #0` does the same, with 6
+more bit flips in that instruction. On RV32 each mask is a `seqz`/`snez`
+on its own registers and no such fault exists.
+
+**Thumb-specific: one register for both lengths (the three PIN-comparing
+images and `fsm_protected`, 1 to 2 each).** The caller passes the two
+slices of the compare with `movs r1, #4; mov r3, r1`. One flipped bit in
+the immediate gives two empty slices, and two empty slices are equal.
+No such fault succeeds on RV32.
+
+**Thumb-specific: one register for the loop bound and the expected count
+(`loop_protected`, 6 in every configuration where the round is
+inlined).** In `stretch`, the constant 12 is loaded once (`movs r4, #12`) for
+everything that needs the number of rounds, and one `movs r0, #0`
+initializes what starts at zero. A flipped bit there runs fewer rounds and the count
+agrees. On RV32 the image is at 0 at `-O2`/`-O3`.
+
+**Thumb-specific: `ct::eq` operand spills (`pin_protected_basic`, 5 at
+`1`/`2`/`3`).** `ct::eq` spills its two pointers with two adjacent stores
+(`str r2, [sp, #16]`; `str r0, [sp, #12]`, `src/ct.rs:64`) and reloads
+them in the loops; a flipped register number in a store, or a reload
+turned into a store by bit 11 (`ldr` -> `str`), makes both sides the same
+buffer. `ct::eq_distinct` catches all of these (`pin_protected`: 0).
+
+**Same as RV32: `ct::eq_u32` (`select_protected`, 11 to 12 without
+LTO).** The two plain operands are spilled by two adjacent stores
+(`str r0, [sp]`; `str r1, [sp, #4]`, `src/ct.rs:224`): a flipped register
+number or offset in one of them, or skipping the second, compares an
+operand with itself or with a stale slot.
+
+**Same as RV32: the masks of `ct::cond_copy` / `ct::select_bytes`
+(`select_protected`, 1 to 7).** One flipped register number in a move of
+`select_masks` (`mov r0, r4` -> `mov r2, r4`, inlined at
+`src/ct.rs:462`) swaps the roles of the two masks.
+
+**Same as RV32: `SecSwitch` (`fsm_protected`, up to 7).** A branch of the
+`match` in `dispatch` whose target is one bit away from the RESET arm
+(`beq`, one offset bit); `end()` fires afterwards.
+
+**Same as RV32: `counted` where the round is a call (`loop_protected` at
+`1`, `s`, `z`: 98 to 122).** Skipping the `bl` to the round function, or
+the move of its result, in any of the 12 rounds.
+
+**Same kind as RV32's artefact of the stored PIN (`pin_protected*`,
+input 2, 1 skip and 3 flips).** With the PIN whose first byte is wrong,
+skipping the read of that byte (`ldrb r0, [r6]`) or redirecting its
+result leaves a stale register in its place, which happens to hold the
+right value.
+
+**Corrupted call targets (`pin_protected_basic` at `s`: 1).** One flipped
+bit in the offset of a `bl` inside `FlowSig::verify` derails the run, which
+reaches the hard-coded unlock; `pin_protected`, where the command is
+sealed under the decision, has no such fault.
+
+The all-zero candidate, which is most of what is left on RV32, does not
+show among the single faults on Thumb at `-O3` (no successful skip or
+instruction flip needs the all-zero PIN): the address of the reference
+PIN is one literal-pool load (`ldr r2, [pc, #...]`), not a `lui`/`addi`
+pair. It is there under model d (a flipped bit in the register that
+holds the pointer).
+
+`bounds_protected` is at 0 for every single fault in every
+configuration, as on RV32.
+
 ## Limits
 
 * **Simulated faults.** A model, not silicon: no multi-bit or stuck-at
@@ -540,10 +880,17 @@ protects the branch, not a decision computed on unprotected values.
   in practice.
 * **The chosen fault models.** Skips and single bit flips, at most two
   skips per run. The gate only looks at single faults.
-* **One compiler version, one instruction set.** rustc 1.100.0 for
-  RV32IMC. The compiler makes different choices on other versions and
-  architectures (there is no Thumb simulator); the root causes above are
-  source-level and carry over, the counts do not.
+* **One compiler version, two instruction sets.** rustc 1.100.0 for
+  RV32IMC and for ARMv6-M Thumb. The compiler makes different choices on
+  other versions and architectures (ARMv7-M with Thumb-2, for instance,
+  has conditional execution and would not share the Thumb-1 shapes
+  described above); the root causes are source-level and carry over, the
+  counts do not.
+* **Thumb: no exceptions, no interrupts.** A fault that a real Cortex-M0
+  would answer with its HardFault handler ends the simulated run as a
+  crash; what the handler of a real firmware does next is not modelled.
+  UNPREDICTABLE encodings are treated as undefined, where real silicon
+  usually executes something.
 * **Small programs, a few inputs.** Six scenarios of a few hundred to a
   few thousand instructions, two to five attacker inputs each. A zero
   means that no modelled fault won on these inputs. The inputs are fixed:
@@ -557,8 +904,9 @@ protects the branch, not a decision computed on unprotected values.
   The bounds scenario does not see a write that wraps around the address
   space (it traps in the simulator).
 * **Unused flash reads as zero**, and RAM starts zeroed.
-* Loads and stores at unaligned addresses are allowed; a core that traps
-  on them would turn a few outcomes into crashes.
+* On RV32, loads and stores at unaligned addresses are allowed; a core
+  that traps on them would turn a few outcomes into crashes. On Thumb
+  they fault, as on a Cortex-M0.
 * **Not exercised:** `Jitter`, `SecU8`/`SecU16`/`SecU64` and the 64-bit
   `ct` functions, the secure arithmetic beyond `dec` and the comparisons,
   `SecState::try_transition` / `get`, `SecSwitch::end_any`,
