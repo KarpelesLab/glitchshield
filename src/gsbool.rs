@@ -79,10 +79,10 @@ pub(crate) fn mask_nonzero(x: u32) -> u32 {
 /// * branch with `gs_if!((flag) { .. } else { .. })`: the macro
 ///   evaluates the condition twice and checks the second evaluation in
 ///   the arm that was taken;
-/// * release what the protected action needs with
-///   [`unseal`](Self::unseal), inside the function that acts: unlike a
-///   check, this still holds when a corrupted jump lands behind the
-///   checks.
+/// * record the decision in the [`FlowSig`](crate::FlowSig) of the
+///   operation ([`grant`](crate::FlowSig::grant)) and let the protected
+///   action take what it needs from that signature: unlike a check,
+///   this still holds when a corrupted jump lands behind the checks.
 ///
 /// **Footguns.** `==` / `!=` on `GsBool` (from `PartialEq`) are plain,
 /// single, non-redundant comparisons of the raw words, which do not
@@ -317,74 +317,6 @@ impl GsBool {
     /// ```
     pub fn assert_false_with(self, reason: Reason) {
         assert_not_bool(self, reason);
-    }
-
-    /// Seal a word under a `TRUE` decision: the result only turns back
-    /// into `word` through [`unseal`](Self::unseal) on a `GsBool` that
-    /// really holds `TRUE`. `const`: meant to be evaluated at compile
-    /// time, so that `word` itself is nowhere in the image.
-    #[must_use]
-    pub const fn seal(word: u32) -> u32 {
-        word ^ TRUE
-    }
-
-    /// Hardened gate that also releases a sealed word: returns only if
-    /// `self` is `TRUE` (dual-checked, [`Reason::Branch`] otherwise), and
-    /// the returned value is computed **from the stored decision**, not
-    /// from a constant.
-    ///
-    /// # Why
-    ///
-    /// Every check placed *before* a sensitive action shares one blind
-    /// spot: a fault that corrupts a jump target (one flipped bit in the
-    /// offset of a call, a skipped `auipc`) can land *behind* the checks,
-    /// directly on the action. If the action is "write this constant to
-    /// that register", "jump to this address" or "use this key", it then
-    /// simply runs.
-    ///
-    /// The countermeasure is to make the action unable to work without
-    /// the decision. Keep the critical word (command value, address,
-    /// key-slot index, mask of a key) sealed, and unseal it with the
-    /// decision at the point of use, inside the function that performs
-    /// the action:
-    ///
-    /// ```
-    /// use glitchshield::{GsBool, SecBytes};
-    ///
-    /// const UNLOCK_COMMAND: u32 = 0x3CA5_96C3;
-    /// const SEALED_UNLOCK: u32 = GsBool::seal(UNLOCK_COMMAND);
-    ///
-    /// fn write_lock_register(_word: u32) { /* ... */ }
-    ///
-    /// fn do_unlock(ok: GsBool) {
-    ///     // wherever execution comes from, the command is only right
-    ///     // if `ok` holds TRUE here
-    ///     write_lock_register(ok.unseal(SEALED_UNLOCK));
-    /// }
-    ///
-    /// static REFERENCE: SecBytes<4> = SecBytes::new(*b"1234");
-    /// let entered = *b"1234";
-    /// let ok = REFERENCE.eq_bytes(&entered);
-    /// do_unlock(ok);
-    /// assert_eq!(ok.unseal(SEALED_UNLOCK), UNLOCK_COMMAND);
-    /// ```
-    ///
-    /// Reaching the action with a `FALSE` or undecided flag (or with
-    /// whatever a wild jump left in the registers) produces a wrong word,
-    /// several bits away from the right one, instead of the action.
-    /// Pass the `GsBool` itself down to the function that acts; do not
-    /// unseal early and carry the clear word around.
-    /// [`FlowSig::unseal`](crate::FlowSig::unseal) does the same with the
-    /// flow signature, and the two can be chained.
-    #[must_use = "the unsealed word is the point of the call"]
-    pub fn unseal(self, sealed: u32) -> u32 {
-        let c = Volatile::new(self.0);
-        assert_bool(self, Reason::Branch);
-        barrier();
-        // from the slot, not from the constant the check compared with
-        let word = sealed ^ c.get();
-        barrier();
-        word
     }
 
     /// Decode to a plain `bool` (`true` for `FALSE`), after validation
@@ -756,24 +688,6 @@ mod tests {
         assert_eq!(encode_bool_complement(true), !TRUE);
         assert_eq!(encode_bool_complement(false), !FALSE);
         assert_eq!(GsBool::default(), GsBool::UNKNOWN);
-    }
-
-    #[test]
-    fn sealed_word() {
-        panic_on_glitch();
-        const WORD: u32 = 0x3CA5_96C3;
-        const SEALED: u32 = GsBool::seal(WORD);
-        assert_ne!(SEALED, WORD);
-        assert_eq!(T.unseal(SEALED), WORD);
-        // what a jump over the gate would compute from a FALSE flag
-        assert!((SEALED ^ F.to_raw() ^ WORD).count_ones() >= 8);
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Branch")]
-    fn unseal_on_false() {
-        panic_on_glitch();
-        let _ = F.unseal(GsBool::seal(1));
     }
 
     #[test]

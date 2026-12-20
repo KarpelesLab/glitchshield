@@ -248,7 +248,6 @@ pub const TABLE: &[Row] = &[
         &[Guards(1), Consts(&[FALSE])],
         "assert_false with another reason code",
     ),
-    row("gs_probe_bool_unseal", &[Guards(1), Consts(&[TRUE])], ""),
     row("gs_probe_bool_is_true", &[Guards(2)], ""),
     row("gs_probe_bool_is_false", &[Guards(2)], ""),
     row(
@@ -660,7 +659,6 @@ pub const UNPROBED: &[(&str, &str)] = &[
     ("consts::well_separated", "const validation helper"),
     ("flowsig::expect", "const arithmetic"),
     ("flowsig::seal", "const arithmetic"),
-    ("gsbool::seal", "const arithmetic"),
     // a single SecU32::set (gs_probe_secu32_set)
     ("flow::reset", "one SecU32::set"),
     // One SecU32::inc. A wrapper for it is the same machine code as

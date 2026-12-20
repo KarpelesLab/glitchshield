@@ -94,13 +94,6 @@ pub extern "C" fn gs_probe_bool_assert_false_with(b: u32) {
     GsBool::from_raw(b).assert_false_with(Reason::Step);
 }
 
-/// The sealed word is a run-time value here; in an application it is a
-/// constant computed by `GsBool::seal`.
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_bool_unseal(b: u32, sealed: u32) -> u32 {
-    GsBool::from_raw(b).unseal(sealed)
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_bool_is_true(b: u32) -> bool {
     GsBool::from_raw(b).is_true()

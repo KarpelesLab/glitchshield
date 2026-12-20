@@ -25,9 +25,9 @@
 #![no_std]
 #![no_main]
 
+use glitchshield::consts::*;
 use glitchshield::{
-    FlowSig, GsBool, Reason, Sealed, SecBytes, SecState, glitch_trigger, gs_enum, gs_if,
-    set_glitch_handler,
+    FlowSig, Reason, Sealed, SecBytes, SecState, glitch_trigger, gs_enum, gs_if, set_glitch_handler,
 };
 use glitchshield_campaign_firmware::abi::{
     ACT_EXPORT, ACT_OPEN, ACT_PING, ACT_RESET, CMD_EXPORT, CMD_LOGIN, CMD_PING, CMD_RESET, PIN_LEN,
@@ -53,12 +53,11 @@ const LOGIN: u32 = CMD_LOGIN as u32;
 const EXPORT: u32 = CMD_EXPORT as u32;
 const RESET: u32 = CMD_RESET as u32;
 
+const PIN_OK: u32 = ENUM_0; // decisions recorded in the signature
 /// The action word of each command, sealed under its path.
 const DO_PING: Sealed = FlowSig::seal(&[PING], ACT_PING);
-const IN_LOGIN: u32 = FlowSig::expect(&[LOGIN]);
-const IN_EXPORT: u32 = FlowSig::expect(&[EXPORT]);
-const SEALED_OPEN: u32 = GsBool::seal(ACT_OPEN);
-const SEALED_EXPORT: u32 = GsBool::seal(ACT_EXPORT);
+const DO_OPEN: Sealed = FlowSig::seal(&[LOGIN, PIN_OK], ACT_OPEN);
+const DO_EXPORT: Sealed = FlowSig::seal(&[EXPORT, Session::Open as u32], ACT_EXPORT);
 const DO_RESET: Sealed = FlowSig::seal(&[RESET], ACT_RESET);
 
 static REFERENCE_PIN: SecBytes<PIN_LEN> = SecBytes::new(STORED_PIN);
@@ -68,12 +67,11 @@ fn on_glitch(reason: Reason) {
 }
 
 fn login(flow: &mut FlowSig, session: &mut SecState<Session>, pin: &SecBytes<PIN_LEN>) {
-    flow.verify(IN_LOGIN);
     let ok = REFERENCE_PIN.eq(pin);
+    flow.grant(PIN_OK, ok);
     gs_if!((ok) {
-        ok.assert_true();
         session.transition(Session::Locked, Session::Open);
-        action(ok.unseal(SEALED_OPEN));
+        action(flow.unseal(DO_OPEN));
     } else {
         ok.assert_false();
         report_locked();
@@ -81,12 +79,10 @@ fn login(flow: &mut FlowSig, session: &mut SecState<Session>, pin: &SecBytes<PIN
 }
 
 fn export(flow: &mut FlowSig, session: &SecState<Session>) {
-    flow.verify(IN_EXPORT);
+    session.record(flow); // the state itself, not a decision about it
     let open = session.is(Session::Open);
     gs_if!((open) {
-        // re-check the state at the point of use
-        session.expect(Session::Open);
-        action(open.unseal(SEALED_EXPORT));
+        action(flow.unseal(DO_EXPORT));
     } else {
         open.assert_false();
         report_locked();

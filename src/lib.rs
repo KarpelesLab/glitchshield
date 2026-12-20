@@ -25,8 +25,9 @@
 //!   MAC, hash) in a [`SecBytes`] and compare with [`SecBytes::eq`] or
 //!   [`SecBytes::eq_bytes`], branch with [`gs_if!`] on
 //!   the [`GsBool`] itself (not on `flag == GsBool::TRUE`, which is a
-//!   plain one-bit comparison again), and let the protected action take
-//!   what it needs from the decision with [`GsBool::unseal`].
+//!   plain one-bit comparison again), record the decision in a
+//!   [`FlowSig`] and let the protected action take what it needs from
+//!   the signature with [`FlowSig::unseal`].
 //!
 //! ## Drop guards and panics
 //!

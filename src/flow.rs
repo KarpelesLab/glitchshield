@@ -48,7 +48,7 @@ use crate::volatile::{Volatile, barrier};
 /// * **Covered:** a skipped or inverted conditional branch, a corrupted
 ///   decision value, an invalid/undecided `GsBool`. A jump that lands
 ///   *inside* an arm, behind its check, is not: make the action need the
-///   decision ([`GsBool::unseal`], [`FlowSig`](crate::FlowSig)).
+///   decision ([`FlowSig`](crate::FlowSig)).
 /// * **`GsBool` condition:** the decision is as strong as whatever
 ///   produced the value ([`SecU32::eq`](crate::SecU32::eq),
 ///   [`ct::eq`](crate::ct::eq), ... are dual-domain themselves). This is
