@@ -105,6 +105,11 @@ pub const GLITCH_TRIGGER: &str = "14glitch_trigger";
 
 /// Both encodings and both complements: a validity check done in the
 /// value domain and again in the complement domain.
+/// A decision materialised without a branch: the result is
+/// `FALSE ^ (mask & DELTA)` (and the same on complements), so the swap
+/// constant must appear and neither encoding is loaded by a branch arm.
+const DELTA: u32 = TRUE ^ FALSE;
+const DECISION: Check = Consts(&[DELTA]);
 const BOOL_DUAL: Check = Consts(&[TRUE, FALSE, !TRUE, !FALSE]);
 
 // Reading the notes: every `Volatile::get()` of the source is one load
@@ -179,12 +184,12 @@ pub const TABLE: &[Row] = &[
     ),
     row(
         "gs_probe_secu32_eq",
-        &[Guards(6), Loads(22), Stores(4), BOOL_DUAL],
+        &[Guards(6), Loads(22), Stores(4), DECISION],
         "2 verify + value-domain compare + complement-domain compare + dual_decision, whose second result is stored inverted",
     ),
     row(
         "gs_probe_secu32_eq_plain",
-        &[Guards(4), Loads(16), Stores(5), BOOL_DUAL],
+        &[Guards(4), Loads(16), Stores(5), DECISION],
         "the plain operand and its complement live in volatile slots",
     ),
     row(
@@ -194,7 +199,7 @@ pub const TABLE: &[Row] = &[
             Loads(22),
             Stores(4),
             OrderedCompares(2),
-            BOOL_DUAL,
+            DECISION,
         ],
         "`<` on the value halves and, reversed, on the complement halves: two ordering comparisons",
     ),
@@ -205,7 +210,7 @@ pub const TABLE: &[Row] = &[
             Loads(22),
             Stores(4),
             OrderedCompares(2),
-            BOOL_DUAL,
+            DECISION,
         ],
         "",
     ),
@@ -216,7 +221,7 @@ pub const TABLE: &[Row] = &[
             Loads(16),
             Stores(5),
             OrderedCompares(2),
-            BOOL_DUAL,
+            DECISION,
         ],
         "",
     ),
@@ -237,7 +242,7 @@ pub const TABLE: &[Row] = &[
             Loads(22),
             Stores(9),
             OrderedCompares(6),
-            BOOL_DUAL,
+            DECISION,
         ],
         "verify of the address + three ordering comparisons per domain + dual_decision",
     ),
@@ -248,7 +253,7 @@ pub const TABLE: &[Row] = &[
             Loads(16),
             Stores(10),
             OrderedCompares(6),
-            BOOL_DUAL,
+            DECISION,
         ],
         "four plain operands, each with its complement in a volatile slot; three ordering comparisons per domain + dual_decision",
     ),
@@ -276,17 +281,17 @@ pub const TABLE: &[Row] = &[
     // ---------------------------------------------------------------- ct
     row(
         "gs_probe_ct_eq",
-        &[Guards(4), Loads(11), Stores(6), Consts(&[TRUE, FALSE])],
+        &[Guards(4), Loads(11), Stores(6), DECISION],
         "loop body: x, y, diff, ndiff, round counter; then round-count checks, diff/ndiff cross-check and final mapping check. Constant-timeness is NOT checked here",
     ),
     row(
         "gs_probe_ct_eq_u32",
-        &[Guards(2), Loads(4), Stores(2), Consts(&[TRUE, FALSE])],
+        &[Guards(2), Loads(4), Stores(2), DECISION],
         "",
     ),
     row(
         "gs_probe_ct_eq_u64",
-        &[Guards(2), Loads(8), Stores(4), Consts(&[TRUE, FALSE])],
+        &[Guards(2), Loads(8), Stores(4), DECISION],
         "",
     ),
     row(
