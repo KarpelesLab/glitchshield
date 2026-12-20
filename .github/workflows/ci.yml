@@ -1,0 +1,206 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the runs of the previous one;
+# pushes to master always run to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Minimum supported Rust version: keep in sync with `rust-version` in
+  # Cargo.toml (and the two `toolchain:` matrix entries below).
+  MSRV: "1.95"
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+      - name: cargo fmt (asm-check)
+        run: cargo fmt --manifest-path asm-check/Cargo.toml --all --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: thumbv7em-none-eabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            asm-check
+      - name: clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: clippy (asm-check)
+        run: cargo clippy --manifest-path asm-check/Cargo.toml --all-targets -- -D warnings
+      # the probe is a `no_std` staticlib: it only builds for bare-metal targets
+      - name: clippy (asm-check probe)
+        run: >
+          cargo clippy --manifest-path asm-check/Cargo.toml -p gs-asm-probe
+          --target thumbv7em-none-eabi --all-features -- -D warnings
+
+  test:
+    name: test (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, "1.95"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: Swatinem/rust-cache@v2
+      - name: test (debug)
+        run: cargo test
+      - name: test (release)
+        run: cargo test --release
+      # With `link-handler` the final binary must define the handler
+      # symbol. The crate's own unit tests do; doctests and downstream
+      # test binaries cannot, hence `--lib`.
+      - name: test (link-handler, debug)
+        run: cargo test --lib --features link-handler
+      - name: test (link-handler, release)
+        run: cargo test --lib --features link-handler --release
+
+  doc:
+    name: rustdoc
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo doc --no-deps
+
+  cross:
+    name: build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - thumbv6m-none-eabi # no atomic CAS: volatile handler storage
+          - thumbv7em-none-eabi
+          - riscv32imc-unknown-none-elf # no atomics at all
+          - wasm32-unknown-unknown # no inline asm: fallback barrier
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: build (debug)
+        run: cargo build --target ${{ matrix.target }}
+      - name: build (release)
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: build (release, link-handler)
+        run: cargo build --release --target ${{ matrix.target }} --features link-handler
+
+  cross-msrv:
+    name: build (MSRV, embedded)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+          targets: thumbv6m-none-eabi,riscv32imc-unknown-none-elf
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --target thumbv6m-none-eabi
+      - run: cargo build --release --target riscv32imc-unknown-none-elf --all-features
+
+  # The redundant checks only help if the optimizer keeps them: build the
+  # probe crate for embedded targets and check the generated assembly
+  # against asm-check/src/expect.rs.
+  asm-check:
+    name: assembly regression check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imc-unknown-none-elf,thumbv7em-none-eabi,thumbv6m-none-eabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: asm-check
+      - name: parser self-tests
+        run: cargo test --manifest-path asm-check/Cargo.toml
+      - name: asm-check
+        run: cargo run --manifest-path asm-check/Cargo.toml -- --report
+
+  miri:
+    name: miri
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo miri setup
+      # `barrier()` has a `cfg(miri)` fallback (no inline asm).
+      - run: cargo miri test
+      - name: miri (link-handler)
+        run: cargo miri test --lib --features link-handler
+
+  # Fault-injection campaign (simulator in `campaign/`). The job is a
+  # no-op until that directory exists.
+  campaign:
+    name: fault-injection campaign
+    runs-on: ubuntu-latest
+    env:
+      # ---------------------------------------------------------------
+      # PLACEHOLDER: replace with the campaign's quick command once
+      # `campaign/` has landed. It must exit non-zero on an undetected
+      # fault and finish within a few minutes.
+      CAMPAIGN_CMD: cargo run --release --manifest-path campaign/Cargo.toml -- --quick
+      # Extra rustup targets the campaign needs (comma separated).
+      CAMPAIGN_TARGETS: riscv32imc-unknown-none-elf,thumbv7em-none-eabi
+      # ---------------------------------------------------------------
+    steps:
+      - uses: actions/checkout@v7
+      - name: detect campaign/
+        id: detect
+        run: |
+          if [ -f campaign/Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::campaign/Cargo.toml not found, skipping the fault-injection campaign"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.detect.outputs.present == 'true'
+        with:
+          targets: ${{ env.CAMPAIGN_TARGETS }}
+      - uses: Swatinem/rust-cache@v2
+        if: steps.detect.outputs.present == 'true'
+        with:
+          workspaces: campaign
+      - name: run the campaign
+        if: steps.detect.outputs.present == 'true'
+        run: ${{ env.CAMPAIGN_CMD }}

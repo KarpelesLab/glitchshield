@@ -1,0 +1,21 @@
+[package]
+name = "asm-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Assembly regression check: fails when the optimizer folds glitchshield's redundant checks"
+
+# Own workspace: keeps the root crate dependency-free and lets the probe
+# have its own (LTO, panic=abort) release profile.
+[workspace]
+members = ["probe"]
+
+[dependencies]
+
+# Profile of the probe (the checker itself runs in the dev profile).
+# The checker overrides `opt-level` per run.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false

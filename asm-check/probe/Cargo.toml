@@ -1,0 +1,20 @@
+[package]
+name = "gs-asm-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Probe functions whose generated assembly is checked by asm-check"
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+bench = false
+
+[features]
+# Build glitchshield with its link-time handler (the probe then provides
+# `glitchshield_glitch_handler`).
+link-handler = ["glitchshield/link-handler"]
+
+[dependencies]
+glitchshield = { path = "../.." }
