@@ -687,6 +687,37 @@ pub const TABLE: &[Row] = &[
         "one eq_plain + or per accepted id (a loop, counted once unless unrolled) + assert_bool + set",
     ),
     row(
+        "gs_probe_switch_on",
+        &[Guards(28), Loads(91), Stores(36), Consts(&[TRUE, !TRUE])],
+        "on (one set of the selector, before the match) + one executed arm (enter) + leave",
+    ),
+    row(
+        "gs_probe_switch_enter",
+        &[Guards(12), Loads(41), Stores(15), Consts(&[TRUE, !TRUE])],
+        "eq_plain on the stored selector + assert_bool + xor_plain of the stored selector with the mark: the entered state is derived from protected storage, not written as a constant, so a landing behind the comparison does not make a valid state for another case",
+    ),
+    row(
+        "gs_probe_switch_unseal",
+        &[Guards(7), Loads(26), Stores(9), Consts(&[TRUE, !TRUE])],
+        "eq_plain + assert_bool, then the word is XORed with one more read of the stored state, not with the constant",
+    ),
+    row(
+        "gs_probe_switch_leave",
+        &[Guards(11), Loads(36), Stores(13), Consts(&[TRUE, !TRUE])],
+        "eq_plain + assert_bool + set: the cost of end",
+    ),
+    row(
+        "gs_probe_counted_fold",
+        &[
+            Guards(27),
+            Loads(89),
+            Stores(40),
+            Calls("probe_round", 2),
+            BOOL_DUAL,
+        ],
+        "counted (26 guards) + per round: both copies of the state read, the round called once for each (the two expected calls), both results stored, and one comparison of the two stored results (the 27th guard). The result is read from the first copy",
+    ),
+    row(
         "gs_probe_step_verify",
         &[Guards(7), Loads(24), Stores(9), Consts(&[TRUE, !TRUE])],
         "eq_plain + assert_bool",
@@ -804,6 +835,42 @@ pub const TABLE: &[Row] = &[
         &[Guards(6), Loads(19), Stores(5)],
         "get + set",
     ),
+    // ------------------------------------------------- permit, secbytes
+    row(
+        "gs_probe_permit_step",
+        &[Guards(5), Loads(17), Stores(6)],
+        "one compute on the stored state (rotate and XOR, in both domains) + store: where FlowSig::update takes four protected operations (22 guards)",
+    ),
+    row(
+        "gs_probe_permit_grant",
+        &[Guards(5), Loads(18), Stores(6), Consts(&[TRUE])],
+        "step, with the decision read from a volatile slot of its own and XORed into the step id: no branch on the decision (the constant is TRUE, folded into the id; FALSE does not appear)",
+    ),
+    row(
+        "gs_probe_permit_unseal",
+        &[Guards(12), Loads(43), Stores(15), Consts(&[TRUE, !TRUE])],
+        "eq_plain + assert_bool, the word XORed with one more read of the stored state, then one step (SPENT) from the stored state",
+    ),
+    row(
+        "gs_probe_secbytes_from_fn",
+        &[Calls("glitchshield_probe_read", 2), Stores(8)],
+        "no check here by design (eq compares both copies): the source is called twice per byte, once for each copy, in two loops that run in opposite directions. Stores: the 8 bytes of a copy can be written as two words",
+    ),
+    row(
+        "gs_probe_secbytes_verify",
+        &[Guards(2), Loads(8), Stores(4)],
+        "two passes over the pairs, each accumulating in a volatile slot, one guard per pass",
+    ),
+    row(
+        "gs_probe_secbytes_eq",
+        &[Guards(4), Loads(17), Stores(8), DECISION, BranchFree],
+        "guard 1: the two operands are distinct objects. Pass 1 over the value copies, pass 2 (backwards) over the check copies, each with its own tagged accumulator in a volatile slot; then dual_masks (2 guards) and the pair check. A loop that is not unrolled is counted once",
+    ),
+    row(
+        "gs_probe_secbytes_eq_bytes",
+        &[Guards(4), Loads(23), Stores(18), DECISION, BranchFree],
+        "the candidate is copied into a SecBytes (two reads of each byte), then eq",
+    ),
     // ------------------------------------------------------------ jitter
     row(
         "gs_probe_jitter_delay",
@@ -865,6 +932,7 @@ pub const UNPROBED: &[(&str, &str)] = &[
     ("flowsig::flowsig_expect", "const arithmetic"),
     ("flowsig::seal", "const arithmetic"),
     ("gsbool::seal", "const arithmetic"),
+    ("flow::seal", "const arithmetic"),
     // a single SecU32::set (gs_probe_secu32_set)
     ("callstack::arm", "one SecU32::set"),
     ("callstack::reset", "SecU32::set in a loop"),

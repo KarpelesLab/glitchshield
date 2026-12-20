@@ -19,8 +19,9 @@
 
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
-    CallStack, FlowSig, GsBool, Jitter, Reason, SecState, SecSwitch, SecU32, SecU32Dual, SecU64,
-    StepCounter, counted, ct, gs_enum, gs_if, range_check, switch_default_attack,
+    CallStack, FlowSig, GsBool, Jitter, Permit, Reason, SecBytes, SecState, SecSwitch, SecU32,
+    SecU32Dual, SecU64, StepCounter, counted, counted_fold, ct, gs_enum, gs_if, range_check,
+    switch_default_attack,
 };
 
 gs_enum! {
@@ -432,6 +433,55 @@ pub extern "C" fn gs_probe_switch_end_any(sw: &mut SecSwitch, a: u32, b: u32) {
     sw.end_any(&[a, b]);
 }
 
+/// The entry-checked form: selector stored before the `match`, `enter`
+/// at the top of the arm, `leave` after it.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_switch_on(cmd: u32) -> u32 {
+    let mut sw = SecSwitch::on(cmd);
+    let r = match cmd {
+        ENUM_0 => {
+            sw.enter(ENUM_0);
+            0x1111_1111
+        }
+        ENUM_1 => {
+            sw.enter(ENUM_1);
+            0x2222_2222
+        }
+        _ => switch_default_attack(),
+    };
+    sw.leave(cmd);
+    r
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_switch_enter(sw: &mut SecSwitch, case_id: u32) {
+    sw.enter(case_id);
+}
+
+/// The stored state releases the sealed word.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_switch_unseal(sw: &SecSwitch, case_id: u32, sealed: u32) -> u32 {
+    sw.unseal(case_id, sealed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_switch_leave(sw: &mut SecSwitch, selector: u32) {
+    sw.leave(selector);
+}
+
+/// One round of an opaque mixer, out of line: the body of the fold is a
+/// call, the case `counted_fold` exists for.
+#[inline(never)]
+fn probe_round(x: u32) -> u32 {
+    core::hint::black_box(x ^ (x >> 15)).wrapping_mul(0x2C1B_3C6D)
+}
+
+/// Every round is computed twice, from two copies of the state.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_counted_fold(rounds: u32, init: u32) -> u32 {
+    counted_fold(rounds, init, |_, x| probe_round(x))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_step_verify(steps: &StepCounter, expected: u32) {
     steps.verify(expected);
@@ -561,6 +611,55 @@ pub extern "C" fn gs_probe_flowsig_unseal(sig: &FlowSig, expected: u32, sealed: 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_flowsig_suspend(sig: &mut FlowSig) -> u32 {
     sig.suspend()
+}
+
+// ---------------------------------------------------------------- permit
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_permit_step(permit: &mut Permit, step_id: u32) {
+    permit.step(step_id);
+}
+
+/// The decision is folded into the state, not branched on.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_permit_grant(permit: &mut Permit, step_id: u32, decision: u32) {
+    permit.grant(step_id, GsBool::from_raw(decision));
+}
+
+/// The stored state releases the sealed word, then moves on.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_permit_unseal(permit: &mut Permit, expected: u32, sealed: u32) -> u32 {
+    permit.unseal(expected, sealed)
+}
+
+// -------------------------------------------------------------- secbytes
+
+/// Each byte of the source is read twice.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secbytes_from_fn(out: &mut SecBytes<8>, source: &[u8; 8]) {
+    *out = SecBytes::from_fn(|i| glitchshield_probe_read(source, i));
+}
+
+/// An opaque byte source.
+#[inline(never)]
+fn glitchshield_probe_read(source: &[u8; 8], index: usize) -> u8 {
+    core::hint::black_box(source[index & 7])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secbytes_verify(bytes: &SecBytes<8>) {
+    bytes.verify();
+}
+
+/// Value copies, then check copies: two passes over different memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secbytes_eq(reference: &SecBytes<8>, candidate: &SecBytes<8>) -> u32 {
+    reference.eq(candidate).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secbytes_eq_bytes(reference: &SecBytes<8>, candidate: &[u8; 8]) -> u32 {
+    reference.eq_bytes(candidate).to_raw()
 }
 
 // ---------------------------------------------------------------- jitter
