@@ -377,6 +377,13 @@ impl ImageCost {
         self.inputs.iter().map(|i| i.cycles).max().unwrap_or(0)
     }
 
+    /// Cycles of the worst input on a Cortex-M0 built with the small
+    /// multiplier, where `muls` takes 32 cycles instead of 1.
+    pub fn cycles_small_multiplier(&self) -> u64 {
+        let cycles = self.inputs.iter().map(|i| i.cycles + 31 * i.muls);
+        cycles.max().unwrap_or(0)
+    }
+
     pub fn stack(&self) -> u32 {
         self.inputs.iter().map(|i| i.stack).max().unwrap_or(0)
     }
@@ -844,7 +851,8 @@ pub fn print_budget(configs: &[ConfigCost]) {
     println!(
         "\nbudget view: the protected images on an example ARMv6-M device with {} kB of \
          flash and {} kB of RAM (whole image, reset to exit, worst input; \"over unprot.\" \
-         is what the protection adds)",
+         is what the protection adds; times with the single-cycle multiplier, the last \
+         column is the cycles with the 32-cycle one)",
         BUDGET_FLASH / 1024,
         BUDGET_RAM / 1024
     );
@@ -863,9 +871,14 @@ pub fn print_budget(configs: &[ConfigCost]) {
     for clock in BUDGET_CLOCKS {
         header.push(format!("at {} MHz", clock / 1_000_000));
     }
+    header.push("cycles, 32-cycle muls".to_string());
     let mut rows = Vec::new();
-    for config in &chosen {
-        for image in config.images.iter().filter(|i| i.role == Role::Protected) {
+    for index in 0..chosen[0].images.len() {
+        for config in &chosen {
+            let image = &config.images[index];
+            if image.role != Role::Protected {
+                continue;
+            }
             let base = unprotected(&config.images, image);
             let flash = Metric::Text.value(image);
             let ram_of = |i: &ImageCost| Metric::Stack.value(i) + Metric::Ram.value(i);
@@ -894,6 +907,7 @@ pub fn print_budget(configs: &[ConfigCost]) {
             for clock in BUDGET_CLOCKS {
                 row.push(format!("{:.1} us", 1e6 * cycles as f64 / clock as f64));
             }
+            row.push(image.cycles_small_multiplier().to_string());
             rows.push(row);
         }
     }
