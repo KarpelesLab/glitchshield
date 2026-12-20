@@ -19,8 +19,8 @@
 
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
-    FlowSig, GsBool, Jitter, Reason, Sealed, SecBytes, SecState, SecU32, SecU64, StepCounter,
-    counted_fold, ct, gs_enum, gs_if,
+    FlowSig, GsBool, Reason, Sealed, SecBytes, SecState, SecU32, SecU64, StepCounter, counted_fold,
+    ct, gs_enum, gs_if,
 };
 
 gs_enum! {
@@ -422,13 +422,4 @@ pub extern "C" fn gs_probe_secbytes_eq(reference: &SecBytes<8>, candidate: &SecB
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_secbytes_eq_bytes(reference: &SecBytes<8>, candidate: &[u8]) -> u32 {
     reference.eq_bytes(candidate).to_raw()
-}
-
-// ---------------------------------------------------------------- jitter
-
-/// Not a check: here so that the busy loop survives (volatile counter)
-/// and so that the remainder has no division-by-zero panic path.
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_jitter_delay(jitter: &mut Jitter) {
-    jitter.delay();
 }

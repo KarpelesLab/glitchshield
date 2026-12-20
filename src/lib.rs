@@ -30,6 +30,7 @@
 //!   the signature with [`FlowSig::unseal`].
 //!
 //! [`CallStack`]: #
+//! [`Jitter`]: #
 //! [`range_check`]: #
 //! [`SecU8`]: #
 //! [`SecU32Dual`]: #
@@ -50,7 +51,6 @@ mod flow;
 mod flowsig;
 mod gsbool;
 mod handler;
-mod jitter;
 mod secbytes;
 mod secenum;
 mod secval;
@@ -66,7 +66,6 @@ pub(crate) use handler::set_glitch_handler;
 #[cfg(not(feature = "link-handler"))]
 pub use handler::{GlitchHandler, clear_glitch_handler, set_glitch_handler};
 pub use handler::{Reason, glitch_trigger};
-pub use jitter::Jitter;
 pub use secbytes::SecBytes;
 pub use secenum::{SecEnum, SecState};
 pub use secval::{SecOperand, SecU32, SecU64, SecUsize};

@@ -513,12 +513,6 @@ pub const TABLE: &[Row] = &[
         &[Guards(1), DECISION, BranchFree],
         "the candidate is read in place, in both passes",
     ),
-    // ------------------------------------------------------------ jitter
-    row(
-        "gs_probe_jitter_delay",
-        &[IndirectCalls(1), CondBranches(2)],
-        "not a check: generator state read and written back, the entropy hook (the one indirect call, behind its `Option` test), then a countdown in a volatile slot (the loop branch). Here so that the busy loop is seen to survive, and for the scan of the listing for panicking paths: the remainder by `max_iter` must not bring a division panic",
-    ),
     // ----------------------------------------------------------- handler
     Row {
         func: "gs_probe_clear_handler",
@@ -557,7 +551,6 @@ pub const UNPROBED: &[(&str, &str)] = &[
     // constructors and `const` helpers: no check to fold
     ("flow::new", "const constructors"),
     ("flowsig::new", "const constructor"),
-    ("jitter::new", "const constructor"),
     (
         "secenum::new",
         "SecU32::from, probed as gs_probe_secu32_set",
@@ -604,10 +597,6 @@ pub const UNPROBED: &[(&str, &str)] = &[
     // sibling, with another pair of closures
     ("secval::gt", "twin of lt"),
     ("secval::ge", "twin of le"),
-    // not a countermeasure with a check: nothing to fold
-    ("jitter::with_entropy", "builder"),
-    ("jitter::with_max_iter", "builder"),
-    ("jitter::seed", "one volatile store"),
     // measured by symbol, not through a wrapper
     (
         "handler::glitch_trigger",
