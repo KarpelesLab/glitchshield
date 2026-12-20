@@ -25,6 +25,13 @@ use crate::volatile::{Volatile, barrier};
 /// * [`arm`](Self::arm) / [`disarm_verify`](Self::disarm_verify) protect a
 ///   sensitive function against unintended calls ([`Reason::Arm`]).
 ///
+/// These are checks at the *entry* of a function. A fault that corrupts a
+/// jump target can land in the middle of it, behind them: make the
+/// sensitive action itself depend on the decision that authorizes it, by
+/// passing the [`GsBool`](crate::GsBool) down and unsealing the critical
+/// word with [`GsBool::unseal`](crate::GsBool::unseal) at the point of
+/// use.
+///
 /// ```
 /// use glitchshield::{CallStack, consts::*};
 ///

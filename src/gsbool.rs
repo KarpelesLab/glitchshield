@@ -55,8 +55,12 @@ pub(crate) const fn mask_nonzero(x: u32) -> u32 {
 /// * gate with [`assert_true`](Self::assert_true) /
 ///   [`assert_false`](Self::assert_false) (or the `*_with` variants to
 ///   choose the reason code), which only return on the expected value;
-/// * branch with `gs_if!((flag.is_true()) { .. } else { .. })`: the macro
-///   evaluates the condition twice and re-verifies the branch taken.
+/// * branch with `gs_if!((flag) { .. } else { .. })`: the macro
+///   evaluates the condition twice and re-verifies the branch taken;
+/// * release what the protected action needs with
+///   [`unseal`](Self::unseal), inside the function that acts: unlike a
+///   check, this still holds when a corrupted jump lands behind the
+///   checks.
 ///
 /// **Footguns.** `==` / `!=` on `GsBool` (from `PartialEq`) are plain,
 /// single, non-redundant comparisons of the raw words, which do not

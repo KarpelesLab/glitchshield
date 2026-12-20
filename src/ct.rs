@@ -6,6 +6,11 @@
 //! strings count their rounds, so a loop cut short by a fault (which
 //! would turn a prefix match into a match) is detected too.
 //!
+//! The comparisons never branch on their outcome to produce the
+//! [`GsBool`]: each domain selects its encoding arithmetically and the
+//! cross-check is made on the two finished words. To compare a candidate
+//! with a reference, prefer [`eq_distinct`] to [`eq`].
+//!
 //! The selection functions take their condition as a [`GsBool`]; an
 //! invalid one triggers [`Reason::Bool`].
 
@@ -36,9 +41,17 @@ use crate::volatile::{Volatile, barrier, read_u8};
 /// mismatch. A fault in one loop (a skipped round, a corrupted bound,
 /// index or pointer, a wrong byte loaded, a corrupted XOR) is not
 /// replayed in the other, and the two accumulators are cross-checked
-/// ([`Reason::Ct`]). The result is then materialized without a branch,
-/// separately from each accumulator, and the two materialized words are
-/// cross-checked again (see `GsBool`'s producers).
+/// ([`Reason::Ct`]).
+///
+/// Each accumulator also counts its rounds in the same word, and in the
+/// same store, as the differences it collects, and "equal" is a tagged
+/// value that depends on the length: skipping the store of the one round
+/// that saw the difference does not leave an "equal" accumulator behind,
+/// and neither does a word loaded from the wrong place.
+///
+/// The result is then materialized without a branch, separately from each
+/// accumulator, and the two materialized words are cross-checked again
+/// (see `GsBool`'s producers).
 ///
 /// # One thing it cannot see
 ///
@@ -93,12 +106,15 @@ fn compare(a: &[u8], b: &[u8], distinct: bool) -> GsBool {
         check_distinct(a, b, &la, &lb);
     }
 
-    // Pass 1: value domain, forward over `a`. The accumulator is a tagged
-    // word: "equal" is `ACC`, not zero. A length mismatch is folded in:
-    // all-ones in the low byte if the lengths differ.
+    // Pass 1: value domain, forward over `a`. The accumulator is one
+    // tagged word: the low byte is the OR of the differences, the upper
+    // bits start at `ACC` and count the rounds, in the same store as the
+    // byte's contribution. "Equal" is therefore `ACC + (len << 8)`, not
+    // zero, and a round whose store was skipped is missing from it.
+    // A length mismatch is folded in: all-ones in the low byte.
     let ld = la.get() ^ lb.get();
     let l = 0u8.wrapping_sub(((ld | ld.wrapping_neg()) >> (usize::BITS - 1)) as u8);
-    let mut diff = Volatile::new(ACC | l as u32); // OR of the differences
+    let mut diff = Volatile::new(ACC | l as u32);
     let mut rounds = Rounds::new();
     let mut i = 0usize;
     while i < a.len() {
@@ -108,7 +124,7 @@ fn compare(a: &[u8], b: &[u8], distinct: bool) -> GsBool {
             (Some(x), Some(y)) => read_u8(x) ^ read_u8(y),
             _ => 0xFF,
         };
-        diff.set(diff.get() | d as u32);
+        diff.set((diff.get() | d as u32).wrapping_add(ROUND));
         rounds.next();
         i = i.wrapping_add(1);
     }
@@ -116,10 +132,11 @@ fn compare(a: &[u8], b: &[u8], distinct: bool) -> GsBool {
     barrier();
 
     // Pass 2: complement domain, backward over `b`, everything read and
-    // computed again. "Equal" is `!ACC`.
+    // computed again: the low byte is the AND of the complemented
+    // differences, the upper bits count down from `!ACC`.
     let ld = lb.get() ^ la.get();
     let l = 0u8.wrapping_sub(((ld | ld.wrapping_neg()) >> (usize::BITS - 1)) as u8);
-    let mut ndiff = Volatile::new(!ACC ^ l as u32); // AND of the complemented differences
+    let mut ndiff = Volatile::new(!ACC ^ l as u32);
     let mut nrounds = RoundsDown::new();
     let mut j = b.len();
     while j > 0 {
@@ -128,13 +145,16 @@ fn compare(a: &[u8], b: &[u8], distinct: bool) -> GsBool {
             (Some(y), Some(x)) => !read_u8(y) ^ read_u8(x),
             _ => 0,
         };
-        ndiff.set(ndiff.get() & (nd as u32 | !0xFF));
+        ndiff.set((ndiff.get() & (nd as u32 | !0xFF)).wrapping_sub(ROUND));
         nrounds.next();
     }
     nrounds.verify(lb.get());
 
     barrier();
-    if !diff.get() != ndiff.get() {
+    // The two accumulators must be complements of each other once the
+    // round count of each pass is taken out (for equal lengths this is
+    // simply `diff ^ ndiff == !0`).
+    if (diff.get() ^ ndiff.get()) != (equal_acc(&la) ^ equal_nacc(&lb)) {
         glitch_trigger(Reason::Ct);
     }
     barrier();
@@ -142,13 +162,28 @@ fn compare(a: &[u8], b: &[u8], distinct: bool) -> GsBool {
         // again, on the registers the two passes just used
         check_distinct(a, b, &la, &lb);
     }
-    // Branchless materialization, one domain per accumulator, cross-checked
-    // on the materialized words.
+    // Branchless materialization, one domain per accumulator (each
+    // against the length of its own pass), cross-checked on the
+    // materialized words.
     dual_masks(
-        || mask_zero(diff.get() ^ ACC),
-        || mask_nonzero(ndiff.get() ^ !ACC),
+        || mask_zero(diff.get() ^ equal_acc(&la)),
+        || mask_nonzero(ndiff.get() ^ equal_nacc(&lb)),
         Reason::Ct,
     )
+}
+
+/// What the value-domain accumulator holds after `len` rounds without a
+/// difference.
+#[inline(always)]
+fn equal_acc(len: &Volatile<usize>) -> u32 {
+    ACC.wrapping_add((len.get() as u32).wrapping_mul(ROUND))
+}
+
+/// What the complement-domain accumulator holds after `len` rounds
+/// without a difference.
+#[inline(always)]
+fn equal_nacc(len: &Volatile<usize>) -> u32 {
+    (!ACC).wrapping_sub((len.get() as u32).wrapping_mul(ROUND))
 }
 
 /// "No difference" value of the value-domain accumulator of the byte
@@ -156,6 +191,8 @@ fn compare(a: &[u8], b: &[u8], distinct: bool) -> GsBool {
 /// nor `!0`, with a clear low byte for the accumulated differences: a
 /// word loaded from the wrong place does not read as "equal".
 const ACC: u32 = 0xC3A5_6900;
+/// One round, in the bits of the accumulator above the difference byte.
+const ROUND: u32 = 0x100;
 /// Same idea for the word compares: `a ^ b ^ EQ` in the value domain,
 /// `!a ^ b ^ NEQ` in the complement domain.
 const EQ: u32 = 0x3C96_A55A;

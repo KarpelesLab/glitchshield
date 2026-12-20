@@ -40,7 +40,8 @@ use crate::volatile::barrier;
 ///    ([`Reason::Bool`] for a `GsBool` condition such as
 ///    [`GsBool::UNKNOWN`], [`Reason::Branch`] for a `bool` one).
 /// 4. The branch is taken on the first slot, and each path re-verifies the
-///    decision on the complemented slot, with barriers.
+///    decision twice more (on the complemented slot, then on both), with
+///    barriers.
 ///
 /// A `GsBool` condition is never converted to a `bool`: the only plain
 /// comparisons are the ones against the hardened encodings above.
@@ -75,7 +76,7 @@ macro_rules! gs_if {
         let mut __gs_nc = $crate::__private::branch_slot();
         $crate::__private::branch_recheck(&__gs_c, &mut __gs_nc, || $cond);
         if $crate::__private::branch_taken(&__gs_c) {
-            $crate::__private::branch_confirm_true(&__gs_nc);
+            $crate::__private::branch_confirm_true(&__gs_c, &__gs_nc);
             $then
         } else {
             $crate::__private::branch_confirm_false(&__gs_c, &__gs_nc);
@@ -189,9 +190,17 @@ pub mod __private {
     }
 
     #[inline(always)]
-    pub fn branch_confirm_true(nc: &Slot) {
+    pub fn branch_confirm_true(c: &Slot, nc: &Slot) {
         barrier();
         if nc.0.get() != !TRUE {
+            glitch_trigger(Reason::Branch);
+        }
+        barrier();
+        // The branch itself and the check above are two skippable
+        // instructions: a third one, on a fresh read of the first slot,
+        // so that a double glitch (or a branch whose corrupted offset
+        // lands just behind the first check) is not enough.
+        if c.0.get() != TRUE {
             glitch_trigger(Reason::Branch);
         }
         barrier();
