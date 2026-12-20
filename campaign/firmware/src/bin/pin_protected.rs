@@ -20,17 +20,13 @@
 #![no_std]
 #![no_main]
 
-use core::ptr;
-
 use glitchshield::consts::*;
 use glitchshield::{
     CallStack, FlowSig, GsBool, Reason, SecU32, StepCounter, ct, flowsig_expect, gs_if,
     set_glitch_handler,
 };
-use glitchshield_campaign_firmware::abi::{
-    MAX_TRIES, MMIO_UNLOCK, PIN_LEN, STORED_PIN, UNLOCK_MAGIC,
-};
-use glitchshield_campaign_firmware::{exit, pin_byte, report_detected, report_locked};
+use glitchshield_campaign_firmware::abi::{MAX_TRIES, PIN_LEN, STORED_PIN, UNLOCK_MAGIC};
+use glitchshield_campaign_firmware::{exit, pin_byte, report_detected, report_locked, unlock_with};
 
 const ID_VERIFY: u32 = ENUM_3; // function IDs
 const ID_UNLOCK: u32 = ENUM_4;
@@ -57,14 +53,6 @@ fn on_glitch(reason: Reason) {
 /// The unlock command, sealed under the decision: the command word
 /// itself is nowhere in this image.
 const SEALED_UNLOCK: u32 = GsBool::seal(UNLOCK_MAGIC);
-
-/// The protected action, with the command word supplied by the caller
-/// (the shared `unlock()` helper hard-codes it).
-#[inline(always)]
-fn unlock_with(word: u32) {
-    // SAFETY: device register.
-    unsafe { ptr::write_volatile(MMIO_UNLOCK as usize as *mut u32, word) }
-}
 
 /// The sensitive action. It refuses to run unless its one legitimate
 /// call site armed it just before, and it cannot work without the

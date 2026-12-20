@@ -29,6 +29,61 @@ test = false
 bench = false
 
 [[bin]]
+name = "pin_protected_basic"
+test = false
+bench = false
+
+[[bin]]
+name = "retry_unprotected"
+test = false
+bench = false
+
+[[bin]]
+name = "retry_protected"
+test = false
+bench = false
+
+[[bin]]
+name = "fsm_unprotected"
+test = false
+bench = false
+
+[[bin]]
+name = "fsm_protected"
+test = false
+bench = false
+
+[[bin]]
+name = "bounds_unprotected"
+test = false
+bench = false
+
+[[bin]]
+name = "bounds_protected"
+test = false
+bench = false
+
+[[bin]]
+name = "loop_unprotected"
+test = false
+bench = false
+
+[[bin]]
+name = "loop_protected"
+test = false
+bench = false
+
+[[bin]]
+name = "select_unprotected"
+test = false
+bench = false
+
+[[bin]]
+name = "select_protected"
+test = false
+bench = false
+
+[[bin]]
 name = "gsif_only"
 test = false
 bench = false
