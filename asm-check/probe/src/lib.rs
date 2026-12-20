@@ -236,28 +236,8 @@ pub extern "C" fn gs_probe_secu64_add_assign(a: &mut SecU64, b: &SecU64) {
 // -------------------------------------------------------------------- ct
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_ct_select_u64(cond: u32, if_true: u64, if_false: u64) -> u64 {
-    ct::select_u64(GsBool::from_raw(cond), if_true, if_false)
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_ct_eq(a: &[u8], b: &[u8]) -> u32 {
     ct::eq(a, b).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_ct_eq_u32(a: u32, b: u32) -> u32 {
-    ct::eq_u32(a, b).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_ct_select_u32(cond: u32, if_true: u32, if_false: u32) -> u32 {
-    ct::select_u32(GsBool::from_raw(cond), if_true, if_false)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_ct_eq_u64(a: u64, b: u64) -> u32 {
-    ct::eq_u64(a, b).to_raw()
 }
 
 #[unsafe(no_mangle)]

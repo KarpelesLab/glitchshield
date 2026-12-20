@@ -125,48 +125,6 @@ fn difference(a: &[u8], b: &[u8], i: usize) -> u8 {
     }
 }
 
-/// Hardened equality of two 32-bit words: `a ^ b` in the value domain,
-/// `!a ^ !b` on complemented copies in the complement domain, each
-/// materialized without a branch, then cross-checked.
-///
-/// To compare with a value that the device stores, prefer
-/// [`SecU32::eq`](crate::SecU32::eq) on a protected copy.
-///
-/// ```
-/// use glitchshield::ct;
-///
-/// ct::eq_u32(7, 7).assert_true();
-/// ct::eq_u32(7, 8).assert_false();
-/// ```
-pub fn eq_u32(a: u32, b: u32) -> GsBool {
-    let (va, vb) = (Volatile::new(a), Volatile::new(b));
-    barrier();
-    let (na, nb) = (Volatile::new(!a), Volatile::new(!b));
-    barrier();
-    dual_zero(|| va.get() ^ vb.get(), || na.get() ^ nb.get(), Reason::Ct)
-}
-
-/// Hardened equality of two 64-bit words, as [`eq_u32`].
-///
-/// ```
-/// use glitchshield::ct;
-///
-/// ct::eq_u64(1 << 40, 1 << 40).assert_true();
-/// ct::eq_u64(1 << 40, 0).assert_false();
-/// ```
-pub fn eq_u64(a: u64, b: u64) -> GsBool {
-    let (va, vb) = (Volatile::new(a), Volatile::new(b));
-    barrier();
-    let (na, nb) = (Volatile::new(!a), Volatile::new(!b));
-    barrier();
-    let fold = |d: u64| (d as u32) | ((d >> 32) as u32);
-    dual_zero(
-        || fold(va.get() ^ vb.get()),
-        || fold(na.get() ^ nb.get()),
-        Reason::Ct,
-    )
-}
-
 // ------------------------------------------------------------ selection
 //
 // A selection is `(t & mt) | (f & mf)` with two masks of which exactly
@@ -215,54 +173,6 @@ fn complement_masks(nc: &Volatile<u32>) -> (u32, u32) {
         mask_nonzero(nc.get() ^ !FALSE),
         mask_nonzero(nc.get() ^ !TRUE),
     )
-}
-
-/// Constant-time selection: `if_true` when `cond` is TRUE, `if_false`
-/// when it is FALSE, without a branch on `cond`. The complement of the
-/// result is selected independently among the complements of the
-/// operands, and the two must agree ([`Reason::Ct`]).
-///
-/// ```
-/// use glitchshield::{GsBool, ct};
-///
-/// assert_eq!(ct::select_u32(GsBool::TRUE, 1, 2), 1);
-/// assert_eq!(ct::select_u32(GsBool::FALSE, 1, 2), 2);
-/// ```
-pub fn select_u32(cond: GsBool, if_true: u32, if_false: u32) -> u32 {
-    let (c, nc) = store_cond(cond);
-    let (mt, mf) = value_masks(&c);
-    let r = Volatile::new((if_true & mt) | (if_false & mf));
-    barrier();
-    let (mt, mf) = complement_masks(&nc);
-    let nr = Volatile::new((!if_true & mt) | (!if_false & mf));
-    barrier();
-    if r.get() != !nr.get() {
-        glitch_trigger(Reason::Ct);
-    }
-    r.get()
-}
-
-/// [`select_u32`] on 64-bit words.
-///
-/// ```
-/// use glitchshield::{GsBool, ct};
-///
-/// assert_eq!(ct::select_u64(GsBool::TRUE, 1 << 40, 2), 1 << 40);
-/// assert_eq!(ct::select_u64(GsBool::FALSE, 1 << 40, 2), 2);
-/// ```
-pub fn select_u64(cond: GsBool, if_true: u64, if_false: u64) -> u64 {
-    let wide = |m: u32| (m as u64) | ((m as u64) << 32);
-    let (c, nc) = store_cond(cond);
-    let (mt, mf) = value_masks(&c);
-    let r = Volatile::new((if_true & wide(mt)) | (if_false & wide(mf)));
-    barrier();
-    let (mt, mf) = complement_masks(&nc);
-    let nr = Volatile::new((!if_true & wide(mt)) | (!if_false & wide(mf)));
-    barrier();
-    if r.get() != !nr.get() {
-        glitch_trigger(Reason::Ct);
-    }
-    r.get()
 }
 
 /// Start value of the read-back accumulator of [`select_bytes`] and
@@ -432,34 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn words() {
-        panic_on_glitch();
-        assert_eq!(eq_u32(7, 7), GsBool::TRUE);
-        assert_eq!(eq_u32(7, 8), GsBool::FALSE);
-        assert_eq!(eq_u32(0, u32::MAX), GsBool::FALSE);
-        assert_eq!(select_u32(GsBool::TRUE, 1, 2), 1);
-        assert_eq!(select_u32(GsBool::FALSE, 1, 2), 2);
-        assert_eq!(select_u32(GsBool::TRUE, 0, 0), 0);
-        assert_eq!(select_u32(GsBool::FALSE, u32::MAX, u32::MAX), u32::MAX);
-    }
-
-    #[test]
-    fn wide_words() {
-        panic_on_glitch();
-        const HI: u64 = 1 << 40;
-        assert_eq!(eq_u64(7, 7), GsBool::TRUE);
-        assert_eq!(eq_u64(HI, HI), GsBool::TRUE);
-        assert_eq!(eq_u64(u64::MAX, u64::MAX), GsBool::TRUE);
-        assert_eq!(eq_u64(HI | 5, 5), GsBool::FALSE);
-        assert_eq!(eq_u64(HI | 5, HI | 4), GsBool::FALSE);
-        assert_eq!(eq_u64(0, u64::MAX), GsBool::FALSE);
-        for (t, f) in [(HI | 1, 2), (0, u64::MAX), (u64::MAX, HI)] {
-            assert_eq!(select_u64(GsBool::TRUE, t, f), t);
-            assert_eq!(select_u64(GsBool::FALSE, t, f), f);
-        }
-    }
-
-    #[test]
     fn byte_strings() {
         panic_on_glitch();
         let t = [1u8, 2, 3, 0xFF, 0];
@@ -541,19 +423,5 @@ mod tests {
     fn cond_copy_invalid() {
         panic_on_glitch();
         cond_copy(GsBool::UNKNOWN, &mut [0u8; 2], &[1, 2]);
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Bool")]
-    fn select_u64_invalid() {
-        panic_on_glitch();
-        select_u64(GsBool::from_raw(0), 11, 22);
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Bool")]
-    fn select_invalid() {
-        panic_on_glitch();
-        select_u32(GsBool::from_raw(0x1234_5678), 11, 22);
     }
 }

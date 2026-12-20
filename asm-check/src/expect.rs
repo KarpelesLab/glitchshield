@@ -392,38 +392,6 @@ pub const TABLE: &[Row] = &[
         "two passes (forward in the value domain, backward in the complement domain), each with an accumulator that counts its rounds in the same word; one dual decision. CtLoops(2): both passes exist and do not branch on data",
     ),
     row(
-        "gs_probe_ct_eq_u32",
-        &[
-            Guards(1),
-            DECISION,
-            BranchFree,
-            NoSelectBranch,
-            NeverConsts(&[TRUE]),
-        ],
-        "",
-    ),
-    row(
-        "gs_probe_ct_eq_u64",
-        &[
-            Guards(1),
-            DECISION,
-            BranchFree,
-            NoSelectBranch,
-            NeverConsts(&[TRUE]),
-        ],
-        "as eq_u32 on two words",
-    ),
-    row(
-        "gs_probe_ct_select_u32",
-        &[Guards(2), Consts(&[TRUE, !FALSE])],
-        "",
-    ),
-    row(
-        "gs_probe_ct_select_u64",
-        &[Guards(2), Consts(&[TRUE, !FALSE])],
-        "as select_u32",
-    ),
-    row(
         "gs_probe_ct_select_bytes",
         &[Guards(4), Consts(&[TRUE, !FALSE]), CtLoops(2)],
         "lengths, sources do not overlap, value masks exclusive, read-back of the output against the complement-domain masks. CtLoops(2): the selection pass and the read-back pass do not branch on data",
