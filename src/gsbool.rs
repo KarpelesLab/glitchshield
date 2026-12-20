@@ -105,9 +105,34 @@ impl GsBool {
     /// `GsBool` directly (hardened comparisons, [`ct::eq`](crate::ct::eq),
     /// ...).
     ///
-    /// The encoding is selected arithmetically from a mask that went
-    /// through an optimizer black box, not with a branch: there is no
-    /// "load `TRUE`" block that a skipped jump could fall into.
+    /// The encoding is selected arithmetically from a mask, not with a
+    /// branch: there is no "load `TRUE`" block that a skipped jump could
+    /// fall into.
+    ///
+    /// # `const`, and what it costs at run time
+    ///
+    /// This function is `const`, for hardened constants and `static`
+    /// initializers, so it cannot use volatile storage. When it runs at
+    /// run time, the only thing that keeps the optimizer from recognising
+    /// the arithmetic and turning it back into "branch and load one of
+    /// two constants" is [`core::hint::black_box`], which is best-effort
+    /// by its own documentation. On the targets this crate is checked on
+    /// (RV32, Thumb-1, Thumb-2 at opt-levels 1 to 3, `s` and `z`,
+    /// see `asm-check/`) it compiles to a spill, a reload and an
+    /// `and`/`xor`, without a branch.
+    ///
+    /// **For a `bool` computed at run time use `GsBool::from(b)`**
+    /// (or `b.into()`): same result, with the mask kept in a volatile
+    /// slot, which the optimizer must honour. `gs_if!` does so for a
+    /// `bool` condition.
+    ///
+    /// ```
+    /// use glitchshield::GsBool;
+    ///
+    /// const DEBUG_PORT_OPEN: GsBool = GsBool::from_bool(false); // compile time
+    /// let lid_closed = GsBool::from(1 + 1 == 2); // run time
+    /// (lid_closed & !DEBUG_PORT_OPEN).assert_true();
+    /// ```
     #[inline(always)]
     pub const fn from_bool(b: bool) -> Self {
         let mask = core::hint::black_box(0u32.wrapping_sub(b as u32));
@@ -129,6 +154,16 @@ impl GsBool {
 
     /// Dual-checked validation: `self` must be `TRUE` or `FALSE`, else the
     /// handler is called with [`Reason::Bool`].
+    ///
+    /// The two passes are structurally different, so that one fault
+    /// repeated at the same point of each does not pass both:
+    ///
+    /// 1. value domain: the word is compared with the two encodings;
+    /// 2. complement domain: the complemented word is *re-encoded*
+    ///    without a branch (the complement of `TRUE` if it reads as true,
+    ///    of `FALSE` in every other case) into a volatile slot, and must
+    ///    be equal to that: an equality of two loaded words, with no
+    ///    encoding in the comparison itself.
     pub fn verify(self) {
         let c = Volatile::new(self.0);
         if c.get() != TRUE && c.get() != FALSE {
@@ -136,10 +171,15 @@ impl GsBool {
         }
         barrier();
         // The complement lives in its own volatile slot so the second
-        // comparison keeps its own (inverted) immediates.
+        // pass keeps its own (inverted) immediates.
         let nc = Volatile::new(!c.get());
         barrier();
-        if nc.get() != !TRUE && nc.get() != !FALSE {
+        // selector, masked like the ones of `dual_masks`
+        let sel = Volatile::new(mask_zero(nc.get() ^ !TRUE) ^ SEL_F);
+        barrier();
+        let canon = Volatile::new(!FALSE ^ ((sel.get() ^ SEL_F) & DELTA));
+        barrier();
+        if nc.get() != canon.get() {
             glitch_trigger(Reason::Bool);
         }
         barrier();
@@ -401,32 +441,57 @@ impl GsBool {
 
 /// Dual-checked "`b` must be `TRUE`" with a caller-chosen reason code.
 pub(crate) fn assert_bool(b: GsBool, reason: Reason) {
+    assert_encoding(b, TRUE, reason);
+}
+
+/// Dual-checked "`b` must be `FALSE`" with a caller-chosen reason code.
+pub(crate) fn assert_not_bool(b: GsBool, reason: Reason) {
+    assert_encoding(b, FALSE, reason);
+}
+
+/// Dual-checked "`b` must hold `expected`", in two structurally
+/// different passes (as `SecU32::verify` does):
+///
+/// 1. value domain: the word is compared with the encoding (a loaded
+///    word against a constant);
+/// 2. complement domain: a fresh read is XORed with the *complement* of
+///    the encoding into a volatile slot, which must then read all-ones
+///    (the constant is consumed by the XOR, the test is on its result).
+///
+/// The slot is what keeps the second pass in that form: without it the
+/// compiler rewrites `(x ^ !E) == !0` into `x == E`, the first pass again.
+#[inline(always)]
+fn assert_encoding(b: GsBool, expected: u32, reason: Reason) {
     let c = Volatile::new(b.0);
-    if c.get() != TRUE {
+    if c.get() != expected {
         glitch_trigger(reason);
     }
     barrier();
-    let nc = Volatile::new(!c.get());
+    let x = Volatile::new(c.get() ^ !expected);
     barrier();
-    if nc.get() != !TRUE {
+    if x.get() != u32::MAX {
         glitch_trigger(reason);
     }
     barrier();
 }
 
-/// Dual-checked "`b` must be `FALSE`" with a caller-chosen reason code.
-pub(crate) fn assert_not_bool(b: GsBool, reason: Reason) {
-    let c = Volatile::new(b.0);
-    if c.get() != FALSE {
-        glitch_trigger(reason);
-    }
+/// Run-time encoding of a plain `bool`: [`GsBool::from_bool`] with the
+/// mask in a volatile slot instead of behind a `black_box`.
+#[inline(always)]
+pub(crate) fn encode_bool(b: bool) -> u32 {
+    let sel = Volatile::new(0u32.wrapping_sub(b as u32) ^ SEL_T);
     barrier();
-    let nc = Volatile::new(!c.get());
+    FALSE ^ ((sel.get() ^ SEL_T) & DELTA)
+}
+
+/// Complement of the run-time encoding of a plain `bool`, in a different
+/// form from [`encode_bool`]: the mask is all-ones for `false` and
+/// selects from `!TRUE`.
+#[inline(always)]
+pub(crate) fn encode_bool_complement(b: bool) -> u32 {
+    let sel = Volatile::new((b as u32).wrapping_sub(1) ^ SEL_F);
     barrier();
-    if nc.get() != !FALSE {
-        glitch_trigger(reason);
-    }
-    barrier();
+    !TRUE ^ ((sel.get() ^ SEL_F) & DELTA)
 }
 
 /// Turn a decision computed twice (once in the value domain, once in the
@@ -533,8 +598,11 @@ impl Default for GsBool {
 }
 
 impl From<bool> for GsBool {
+    /// Run-time counterpart of [`GsBool::from_bool`]: the same branch-free
+    /// encoding, with the selection mask read back from a volatile slot
+    /// (not `const`, and not dependent on `black_box`).
     fn from(b: bool) -> Self {
-        Self::from_bool(b)
+        Self(encode_bool(b))
     }
 }
 
@@ -642,6 +710,9 @@ mod tests {
         latch ^= T;
         assert_eq!(latch, F);
         assert_eq!(GsBool::from(true), T);
+        assert_eq!(GsBool::from(false), F);
+        assert_eq!(encode_bool_complement(true), !TRUE);
+        assert_eq!(encode_bool_complement(false), !FALSE);
         assert_eq!(GsBool::default(), GsBool::UNKNOWN);
     }
 
@@ -711,6 +782,37 @@ mod tests {
     fn verify_one_bit_flip() {
         panic_on_glitch();
         GsBool::from_raw(TRUE ^ 1).verify();
+    }
+
+    /// The second pass of `verify` alone (the first one skipped) must
+    /// still reject everything but the two encodings.
+    #[test]
+    fn verify_second_pass_alone() {
+        fn second_pass(raw: u32) -> bool {
+            let nc = !raw;
+            let sel = mask_zero(nc ^ !TRUE) ^ SEL_F;
+            nc == !FALSE ^ ((sel ^ SEL_F) & DELTA)
+        }
+        assert!(second_pass(TRUE));
+        assert!(second_pass(FALSE));
+        for raw in [0, 1, u32::MAX, UNKNOWN, DELTA, !TRUE, !FALSE] {
+            assert!(!second_pass(raw), "{raw:#010x}");
+        }
+        for bit in 0..32 {
+            assert!(!second_pass(TRUE ^ (1 << bit)));
+            assert!(!second_pass(FALSE ^ (1 << bit)));
+        }
+    }
+
+    /// Same for the gates: `(x ^ !E) == !0` only for `x == E`.
+    #[test]
+    fn assert_second_pass_alone() {
+        for expected in [TRUE, FALSE] {
+            assert_eq!(expected ^ !expected, u32::MAX);
+            for other in [TRUE ^ FALSE ^ expected, 0, u32::MAX, UNKNOWN, !expected] {
+                assert_ne!(other ^ !expected, u32::MAX);
+            }
+        }
     }
 
     #[test]

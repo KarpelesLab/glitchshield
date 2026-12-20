@@ -96,6 +96,14 @@ macro_rules! secure_value {
                 Self(Volatile::new((value as $st) | ((!value as $st) << Self::SHIFT)))
             }
 
+            /// Flip bits of the stored double-width word (fault
+            /// simulation in this crate's tests).
+            #[cfg(test)]
+            #[allow(dead_code)] // not used at every width
+            pub(crate) fn flip_raw(&mut self, mask: $st) {
+                self.0.set(self.0.get() ^ mask);
+            }
+
             /// Value half (fresh volatile read).
             #[inline(always)]
             fn lo(&self) -> $vt {

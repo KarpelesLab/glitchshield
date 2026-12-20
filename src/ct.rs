@@ -326,18 +326,25 @@ impl RoundsDown {
 /// all-ones iff `cond` is `TRUE` (decided in the value domain) and `mf`
 /// is all-ones iff `cond` is `FALSE` (decided in the complement domain).
 /// Exactly one of them is all-ones, else the handler is called.
+///
+/// Each mask is computed without a comparison and kept in a volatile
+/// slot of its own, from which every use reads it again: the compiler
+/// cannot recognise `(t & mt) | (f & mf)` as a selection and compile it
+/// as a conditional jump on the condition.
 #[inline(always)]
-fn select_masks(cond: GsBool) -> (u32, u32) {
+fn select_masks(cond: GsBool) -> (Volatile<u32>, Volatile<u32>) {
     let c = Volatile::new(cond.to_raw());
     cond.verify();
-    let mt = 0u32.wrapping_sub((c.get() == GsBool::TRUE.to_raw()) as u32);
+    let mt = Volatile::new(mask_zero(c.get() ^ GsBool::TRUE.to_raw()));
     barrier();
     let nc = Volatile::new(!c.get());
     barrier();
-    let mf = 0u32.wrapping_sub((nc.get() == !GsBool::FALSE.to_raw()) as u32);
-    if (mt ^ mf) != u32::MAX {
+    let mf = Volatile::new(mask_zero(nc.get() ^ !GsBool::FALSE.to_raw()));
+    barrier();
+    if (mt.get() ^ mf.get()) != u32::MAX {
         glitch_trigger(Reason::Bool);
     }
+    barrier();
     (mt, mf)
 }
 
@@ -348,10 +355,10 @@ fn select_masks(cond: GsBool) -> (u32, u32) {
 /// complemented inputs ([`Reason::Ct`]).
 pub fn select_u32(cond: GsBool, if_true: u32, if_false: u32) -> u32 {
     let (mt, mf) = select_masks(cond);
-    let r = Volatile::new((if_true & mt) | (if_false & mf));
+    let r = Volatile::new((if_true & mt.get()) | (if_false & mf.get()));
     barrier();
     // complement domain: selecting among the complements gives !r
-    let nr = Volatile::new((!if_true & mt) | (!if_false & mf));
+    let nr = Volatile::new((!if_true & mt.get()) | (!if_false & mf.get()));
     barrier();
     if r.get() != !nr.get() {
         glitch_trigger(Reason::Ct);
@@ -369,11 +376,11 @@ pub fn select_u32(cond: GsBool, if_true: u32, if_false: u32) -> u32 {
 /// ```
 pub fn select_u64(cond: GsBool, if_true: u64, if_false: u64) -> u64 {
     let (mt, mf) = select_masks(cond);
-    let mt = (mt as u64) | ((mt as u64) << 32);
-    let mf = (mf as u64) | ((mf as u64) << 32);
-    let r = Volatile::new((if_true & mt) | (if_false & mf));
+    // each half of each domain reads the masks again
+    let wide = |m: &Volatile<u32>| (m.get() as u64) | ((m.get() as u64) << 32);
+    let r = Volatile::new((if_true & wide(&mt)) | (if_false & wide(&mf)));
     barrier();
-    let nr = Volatile::new((!if_true & mt) | (!if_false & mf));
+    let nr = Volatile::new((!if_true & wide(&mt)) | (!if_false & wide(&mf)));
     barrier();
     if r.get() != !nr.get() {
         glitch_trigger(Reason::Ct);
@@ -408,8 +415,7 @@ pub fn select_bytes(cond: GsBool, out: &mut [u8], if_true: &[u8], if_false: &[u8
     check_len(if_true.len(), len);
     check_len(if_false.len(), len);
     let (mt, mf) = select_masks(cond);
-    let mt = Volatile::new(mt as u8);
-    let mf = Volatile::new(mf as u8);
+    let (mt, mf) = (ByteMask(&mt), ByteMask(&mf));
 
     let mut rounds = Rounds::new();
     for ((o, t), f) in out.iter_mut().zip(if_true).zip(if_false) {
@@ -427,7 +433,7 @@ pub fn select_bytes(cond: GsBool, out: &mut [u8], if_true: &[u8], if_false: &[u8
         rounds.next();
     }
     rounds.verify(len);
-    check_clean(&bad, &mt, &mf);
+    check_clean(&bad, mt.0, mf.0);
 }
 
 /// Constant-time conditional copy: copies `src` into `dst` when `cond` is
@@ -450,8 +456,7 @@ pub fn cond_copy(cond: GsBool, dst: &mut [u8], src: &[u8]) {
     let len = dst.len();
     check_len(src.len(), len);
     let (mt, mf) = select_masks(cond);
-    let mt = Volatile::new(mt as u8);
-    let mf = Volatile::new(mf as u8);
+    let (mt, mf) = (ByteMask(&mt), ByteMask(&mf));
 
     let mut rounds = Rounds::new();
     for (d, s) in dst.iter_mut().zip(src) {
@@ -468,7 +473,7 @@ pub fn cond_copy(cond: GsBool, dst: &mut [u8], src: &[u8]) {
         rounds.next();
     }
     rounds.verify(len);
-    check_clean(&bad, &mt, &mf);
+    check_clean(&bad, mt.0, mf.0);
 }
 
 /// Dual check of a public length.
@@ -484,15 +489,39 @@ fn check_len(len: usize, expected: usize) {
     barrier();
 }
 
-/// End of a select/copy: the read-back found no difference, and the byte
+/// A selection mask used byte by byte: every use is a fresh volatile
+/// read of the word, truncated.
+struct ByteMask<'a>(&'a Volatile<u32>);
+
+impl ByteMask<'_> {
+    #[inline(always)]
+    fn get(&self) -> u8 {
+        self.0.get() as u8
+    }
+}
+
+/// End of a select/copy: the read-back found no difference, and the
 /// masks are still exact complements.
-fn check_clean(bad: &Volatile<u8>, mt: &Volatile<u8>, mf: &Volatile<u8>) {
+///
+/// Three separate guards, each behind its own barrier. They must not be
+/// written as one `if a || b`: a compiler is free to evaluate that as a
+/// single conditional-compare chain ending in ONE branch (Thumb-2 does,
+/// at `-O3`), and skipping that one instruction then defeats every test
+/// of the chain.
+fn check_clean(bad: &Volatile<u8>, mt: &Volatile<u32>, mf: &Volatile<u32>) {
     barrier();
     if bad.get() != 0 {
         glitch_trigger(Reason::Ct);
     }
     barrier();
-    if !bad.get() != 0xFF || (mt.get() ^ mf.get()) != 0xFF {
+    // again, on a complemented copy in a slot of its own
+    let nbad = Volatile::new(!bad.get());
+    barrier();
+    if nbad.get() != 0xFF {
+        glitch_trigger(Reason::Ct);
+    }
+    barrier();
+    if (mt.get() ^ mf.get()) != u32::MAX {
         glitch_trigger(Reason::Ct);
     }
     barrier();
@@ -619,7 +648,7 @@ mod tests {
         panic_on_glitch();
         check_clean(
             &Volatile::new(0x10),
-            &Volatile::new(0xFF),
+            &Volatile::new(u32::MAX),
             &Volatile::new(0),
         );
     }
@@ -630,8 +659,18 @@ mod tests {
         panic_on_glitch();
         check_clean(
             &Volatile::new(0),
-            &Volatile::new(0xFF),
+            &Volatile::new(u32::MAX),
             &Volatile::new(0x01),
+        );
+    }
+
+    #[test]
+    fn clean() {
+        panic_on_glitch();
+        check_clean(
+            &Volatile::new(0),
+            &Volatile::new(0),
+            &Volatile::new(u32::MAX),
         );
     }
 

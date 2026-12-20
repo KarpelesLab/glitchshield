@@ -17,6 +17,12 @@ include = ["/src/**", "/README.md", "/LICENSE", "/NOTICE", "/Cargo.toml"]
 # application) instead of one registered at run time: no function pointer
 # in RAM. Removes `set_glitch_handler`. See `glitch_trigger`.
 link-handler = []
+# Hosted builds only (links `std`, to be enabled by the application crate
+# only): the drop guards (`CallGuard`, `Counted`) skip their check while a
+# panic unwinds through them, instead of treating the abandoned scope as a
+# fault. This weakens them: see "Drop guards and panics" in the crate
+# documentation.
+unwind = []
 
 [dependencies]
 

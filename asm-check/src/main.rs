@@ -11,9 +11,14 @@
 //! ```text
 //! cargo run --manifest-path asm-check/Cargo.toml             # check, default matrix
 //! cargo run --manifest-path asm-check/Cargo.toml -- --report # also print every measure
+//! cargo run --manifest-path asm-check/Cargo.toml -- --wide   # widest matrix
 //! cargo run --manifest-path asm-check/Cargo.toml -- \
 //!     --target riscv32imc-unknown-none-elf --opt 3 --handler registered
 //! ```
+//!
+//! It also reads glitchshield's sources and fails if a public function
+//! has neither a probe nor an entry in `expect::UNPROBED` (see
+//! [`coverage`]).
 //!
 //! The targets must be installed (`rustup target add ...`). The listings
 //! are kept under `<target dir>/asm-check/`, where `<target dir>` is
@@ -23,6 +28,7 @@
 //! build errors.
 
 mod asm;
+mod coverage;
 mod expect;
 
 use std::path::{Path, PathBuf};
@@ -38,9 +44,20 @@ const DEFAULT_TARGETS: [&str; 3] = [
 ];
 const DEFAULT_OPTS: [&str; 3] = ["3", "s", "z"];
 const DEFAULT_HANDLERS: [Handler; 2] = [Handler::Registered, Handler::Linked];
+/// `--wide`: the default targets plus the other installed flavours of the
+/// same instruction sets, at every optimized level.
+const WIDE_TARGETS: [&str; 5] = [
+    "riscv32imc-unknown-none-elf",
+    "riscv32imac-unknown-none-elf",
+    "thumbv7em-none-eabi",
+    "thumbv7em-none-eabihf",
+    "thumbv6m-none-eabi",
+];
+const WIDE_OPTS: [&str; 5] = ["1", "2", "3", "s", "z"];
 
 const USAGE: &str = "\
-usage: asm-check [--target TRIPLE]... [--opt LEVEL]... [--handler registered|linked]... [--report]
+usage: asm-check [--wide] [--target TRIPLE]... [--opt LEVEL]... [--handler registered|linked]...
+                 [--report]
 
   --target TRIPLE   target to build for (riscv* and thumb*/arm* are understood)
                     [default: riscv32imc-unknown-none-elf thumbv7em-none-eabi
@@ -48,7 +65,11 @@ usage: asm-check [--target TRIPLE]... [--opt LEVEL]... [--handler registered|lin
   --opt LEVEL       opt-level of the probe: 0 1 2 3 s z [default: 3 s z]
   --handler KIND    registered (default features) or linked (`link-handler`)
                     [default: both]
-  --report          print the measured values of every row, and the notes
+  --wide            widest matrix: adds riscv32imac and thumbv7em-none-eabihf to
+                    the default targets, and opt-levels 1 and 2 (explicit
+                    --target / --opt still take precedence)
+  --report          print the measured values of every row, their minimum over
+                    the matrix, and the notes
 ";
 
 struct Options {
@@ -65,6 +86,7 @@ fn parse_args() -> Result<Options, String> {
         handlers: Vec::new(),
         report: false,
     };
+    let mut wide = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -77,15 +99,24 @@ fn parse_args() -> Result<Options, String> {
                 other => return Err(format!("unknown handler kind `{other}`")),
             }),
             "--report" => options.report = true,
+            "--wide" => wide = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
     if options.targets.is_empty() {
-        options.targets = DEFAULT_TARGETS.map(String::from).to_vec();
+        options.targets = if wide {
+            WIDE_TARGETS.map(String::from).to_vec()
+        } else {
+            DEFAULT_TARGETS.map(String::from).to_vec()
+        };
     }
     if options.opts.is_empty() {
-        options.opts = DEFAULT_OPTS.map(String::from).to_vec();
+        options.opts = if wide {
+            WIDE_OPTS.map(String::from).to_vec()
+        } else {
+            DEFAULT_OPTS.map(String::from).to_vec()
+        };
     }
     if options.handlers.is_empty() {
         options.handlers = DEFAULT_HANDLERS.to_vec();
@@ -183,6 +214,16 @@ fn evaluate(check: &Check, arch: Arch, m: &Metrics) -> Result<(), String> {
         Check::IndirectCalls(min) => at_least("indirect calls", m.indirect_calls, min),
         Check::CondBranches(min) => at_least("conditional branches", m.cond_branches, min),
         Check::SelfLoops(min) => at_least("containment loops", m.self_loops, min),
+        Check::MaxCondBranches(max) => {
+            if m.cond_branches <= max {
+                Ok(())
+            } else {
+                Err(format!(
+                    "conditional branches: {}, expected at most {max}",
+                    m.cond_branches
+                ))
+            }
+        }
         Check::Calls(sym, min) => at_least(&format!("calls to `{sym}`"), m.calls_to(sym), min),
         Check::Consts(consts) => {
             let missing: Vec<String> = consts
@@ -196,6 +237,47 @@ fn evaluate(check: &Check, arch: Arch, m: &Metrics) -> Result<(), String> {
                 Err(format!(
                     "constant(s) not materialized: {}",
                     missing.join(", ")
+                ))
+            }
+        }
+        Check::BranchFree => {
+            let branched = m.branched_encodings();
+            if branched.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "both encodings of a hardened boolean are loaded as constants into one place \
+                     (a decision materialized by a branch): {}",
+                    branched.join("; ")
+                ))
+            }
+        }
+        Check::NeverConsts(consts) => {
+            let present: Vec<String> = consts
+                .iter()
+                .filter(|c| m.consts.contains(c))
+                .map(|c| format!("{c:#010x}"))
+                .collect();
+            if present.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "constant(s) materialized, expected none: {}",
+                    present.join(", ")
+                ))
+            }
+        }
+        Check::CtLoops(min) => {
+            if m.data_branches.is_empty() {
+                at_least("loops over data bytes", m.data_loops, min)
+            } else {
+                Err(format!(
+                    "conditional branch on loaded data inside a loop: {}",
+                    m.data_branches
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 ))
             }
         }
@@ -233,6 +315,68 @@ fn check_row(row: &Row, arch: Arch, listing: &Listing) -> (Option<Metrics>, Vec<
     (Some(metrics), violations)
 }
 
+/// Which encodings of a hardened boolean the function materializes as
+/// constants, for `--report`: `T` `F` for `TRUE` `FALSE`, `t` `f` for
+/// their complements, `-` when absent.
+fn encodings_loaded(m: &Metrics) -> String {
+    asm::ENCODINGS
+        .iter()
+        .zip(["T", "F", "t", "f"])
+        .map(|(enc, letter)| if m.consts.contains(enc) { letter } else { "-" })
+        .collect()
+}
+
+/// What the flow analyses found, for `--report` (empty if nothing).
+fn flow_findings(m: &Metrics) -> String {
+    let mut text = String::new();
+    for branched in m.branched_encodings() {
+        text.push_str(&format!("  [branched: {branched}]"));
+    }
+    for branch in &m.data_branches {
+        text.push_str(&format!("  [data-dependent: {branch}]"));
+    }
+    text
+}
+
+/// The measures of a row that have a minimum, for the summary of
+/// `--report`.
+#[derive(Clone, Copy)]
+struct Minimum {
+    guards: u32,
+    loads: u32,
+    stores: u32,
+    cond_branches: u32,
+    ordered_compares: u32,
+    data_loops: u32,
+    guard_forms: u32,
+}
+
+impl Minimum {
+    fn of(m: &Metrics) -> Self {
+        Self {
+            guards: m.trigger_edges,
+            loads: m.loads,
+            stores: m.stores,
+            cond_branches: m.cond_branches,
+            ordered_compares: m.ordered_compares,
+            data_loops: m.data_loops,
+            guard_forms: m.guard_forms.len() as u32,
+        }
+    }
+
+    fn min(self, other: Self) -> Self {
+        Self {
+            guards: self.guards.min(other.guards),
+            loads: self.loads.min(other.loads),
+            stores: self.stores.min(other.stores),
+            cond_branches: self.cond_branches.min(other.cond_branches),
+            ordered_compares: self.ordered_compares.min(other.ordered_compares),
+            data_loops: self.data_loops.min(other.data_loops),
+            guard_forms: self.guard_forms.min(other.guard_forms),
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let options = match parse_args() {
         Ok(options) => options,
@@ -247,6 +391,8 @@ fn main() -> ExitCode {
 
     let mut failures = 0u32;
     let mut checked = 0u32;
+    // minimum of every measure over the matrix, per row (`--report`)
+    let mut minimums: Vec<Option<Minimum>> = vec![None; TABLE.len()];
     for target in &options.targets {
         let Some(arch) = Arch::from_target(target) else {
             eprintln!("error: no assembly parser for target `{target}`");
@@ -273,7 +419,7 @@ fn main() -> ExitCode {
                 println!("== {config}  ({})", path.display());
                 if options.report {
                     println!(
-                        "   {:<30} {:>6} {:>5} {:>6} {:>6} {:>5} {:>5} {:>5}  guard shapes",
+                        "   {:<34} {:>6} {:>5} {:>6} {:>6} {:>5} {:>5} {:>5} {:>6} enc   guard shapes",
                         "function",
                         "guards",
                         "loads",
@@ -281,20 +427,28 @@ fn main() -> ExitCode {
                         "condbr",
                         "ordcm",
                         "icall",
-                        "loops"
+                        "loops",
+                        "dloops"
                     );
                 }
                 let mut config_failures = 0;
-                for row in TABLE {
+                for (index, row) in TABLE.iter().enumerate() {
                     if row.handler.is_some_and(|only| only != handler) {
                         continue;
                     }
                     checked += 1;
                     let (metrics, violations) = check_row(row, arch, &listing);
+                    if let Some(m) = &metrics {
+                        let now = Minimum::of(m);
+                        minimums[index] = Some(match minimums[index] {
+                            Some(before) => before.min(now),
+                            None => now,
+                        });
+                    }
                     if options.report {
                         match &metrics {
                             Some(m) => println!(
-                                "   {:<30} {:>6} {:>5} {:>6} {:>6} {:>5} {:>5} {:>5}  {}  {}",
+                                "   {:<34} {:>6} {:>5} {:>6} {:>6} {:>5} {:>5} {:>5} {:>6} {}  {}  {}{}",
                                 row.func,
                                 m.trigger_edges,
                                 m.loads,
@@ -303,10 +457,13 @@ fn main() -> ExitCode {
                                 m.ordered_compares,
                                 m.indirect_calls,
                                 m.self_loops,
+                                m.data_loops,
+                                encodings_loaded(m),
                                 if violations.is_empty() { "ok" } else { "FAIL" },
                                 m.guard_forms.iter().cloned().collect::<Vec<_>>().join(" "),
+                                flow_findings(m),
                             ),
-                            None => println!("   {:<30} (not found)  FAIL", row.func),
+                            None => println!("   {:<34} (not found)  FAIL", row.func),
                         }
                     }
                     for violation in &violations {
@@ -329,7 +486,49 @@ fn main() -> ExitCode {
         }
     }
 
+    // every public function of the library has a probe, or a reason
+    let unprobed = match coverage::unprobed() {
+        Ok(unprobed) => unprobed,
+        Err(e) => {
+            eprintln!("error: reading the sources for the coverage check failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if !unprobed.is_empty() {
+        println!("\npublic functions of glitchshield without a probe:");
+        for name in &unprobed {
+            failures += 1;
+            println!(
+                "   FAIL {name}: no `gs_probe_*` wrapper calls it, and no entry in expect::UNPROBED"
+            );
+        }
+    }
+
     if options.report {
+        println!("\nminimum over the matrix (what a row can require):");
+        println!(
+            "   {:<34} {:>6} {:>5} {:>6} {:>6} {:>5} {:>6} {:>5}",
+            "function", "guards", "loads", "stores", "condbr", "ordcm", "dloops", "forms"
+        );
+        for (row, minimum) in TABLE.iter().zip(&minimums) {
+            if let Some(m) = minimum {
+                println!(
+                    "   {:<34} {:>6} {:>5} {:>6} {:>6} {:>5} {:>6} {:>5}{}",
+                    row.func,
+                    m.guards,
+                    m.loads,
+                    m.stores,
+                    m.cond_branches,
+                    m.ordered_compares,
+                    m.data_loops,
+                    m.guard_forms,
+                    match row.handler {
+                        Some(handler) => format!("  ({handler:?})").to_lowercase(),
+                        None => String::new(),
+                    }
+                );
+            }
+        }
         println!("\nnotes:");
         for row in TABLE.iter().filter(|row| !row.note.is_empty()) {
             println!("   {}: {}", row.func, row.note);

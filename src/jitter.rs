@@ -67,9 +67,11 @@ impl Jitter {
         x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         self.lcg.set(x);
         // volatile counter: the loop survives optimization
-        let mut n = Volatile::new(x % self.max_iter);
+        // `max_iter` is never 0 (see `with_max_iter`); should a fault make
+        // it so, there is no delay rather than a division panic
+        let mut n = Volatile::new(x.checked_rem(self.max_iter).unwrap_or(0));
         while n.get() != 0 {
-            n.set(n.get() - 1);
+            n.set(n.get().wrapping_sub(1));
             barrier();
         }
     }

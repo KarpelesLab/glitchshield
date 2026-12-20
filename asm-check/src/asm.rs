@@ -8,6 +8,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::expect::{FALSE, TRUE};
+
+/// The two encodings of a hardened boolean and their complements: the
+/// constants that a branch-free decision never loads as a result.
+pub const ENCODINGS: [u32; 4] = [TRUE, FALSE, !TRUE, !FALSE];
+
+/// The encoding that `enc` must not share a destination with: the other
+/// truth value of the same domain.
+pub fn opposite_encoding(enc: u32) -> u32 {
+    enc ^ TRUE ^ FALSE
+}
+
 /// Instruction-set family of a listing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Arch {
@@ -83,6 +95,28 @@ pub struct Metrics {
     pub consts: BTreeSet<u32>,
     /// Direct calls (including tail calls), per callee symbol.
     pub calls: BTreeMap<String, u32>,
+    /// Where a hardened-boolean encoding loaded as a *constant* ends up
+    /// unchanged: `(destination, encoding)`, the destination being a
+    /// memory operand (`f: store 12(sp)`) or an argument register at a
+    /// call (`f: arg a0 of g`). A constant that is only compared with, or
+    /// that is combined arithmetically (`FALSE ^ (mask & DELTA)`), does
+    /// not appear. See `Check::BranchFree`.
+    pub encoding_escapes: BTreeSet<(String, u32)>,
+    /// Encodings that are in the return register, as loaded constants,
+    /// at a return of this function. Only meaningful for a function that
+    /// returns a hardened boolean: elsewhere the register holds whatever
+    /// the last comparison left there.
+    pub returned_encodings: BTreeSet<u32>,
+    /// Callees whose return value this function returns unchanged (tail
+    /// calls, and calls after which the return register is not written
+    /// before the return).
+    pub returns_from: BTreeSet<String>,
+    /// Loops that load data bytes: the passes of the constant-time
+    /// byte-string primitives. See `Check::CtLoops`.
+    pub data_loops: u32,
+    /// Conditional branches inside a loop whose test depends on loaded
+    /// data (described as `mnemonic operands`).
+    pub data_branches: BTreeSet<String>,
 }
 
 impl Metrics {
@@ -100,6 +134,33 @@ impl Metrics {
         for (sym, n) in &other.calls {
             *self.calls.entry(sym.clone()).or_default() += weight * n;
         }
+        self.encoding_escapes
+            .extend(other.encoding_escapes.iter().cloned());
+        // `returned_encodings` and `returns_from` are not summed: see
+        // `Listing::closure`
+        self.data_loops += weight * other.data_loops;
+        self.data_branches
+            .extend(other.data_branches.iter().cloned());
+    }
+
+    /// Destinations that receive both truth values of one domain as
+    /// loaded constants (see `Check::BranchFree`), e.g.
+    /// `ret: 0xf6923c8a / 0x72a7d88c`.
+    pub fn branched_encodings(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for (dest, enc) in &self.encoding_escapes {
+            let other = opposite_encoding(*enc);
+            if *enc < other && self.encoding_escapes.contains(&(dest.clone(), other)) {
+                found.push(format!("{dest}: {enc:#010x} / {other:#010x}"));
+            }
+        }
+        for enc in &self.returned_encodings {
+            let other = opposite_encoding(*enc);
+            if *enc < other && self.returned_encodings.contains(&other) {
+                found.push(format!("returned: {enc:#010x} / {other:#010x}"));
+            }
+        }
+        found
     }
 
     /// Number of direct calls to symbols containing `needle`.
@@ -134,7 +195,7 @@ impl Listing {
             }
         }
 
-        let mut functions = BTreeMap::new();
+        let mut collected: Vec<(String, Vec<Line>)> = Vec::new();
         let mut current: Option<(String, Vec<Line>)> = None;
         for raw in text.lines() {
             let line = match raw.find(arch.comment()) {
@@ -149,9 +210,7 @@ impl Listing {
             }
             if let Some(label) = line.strip_suffix(':').filter(|l| is_symbol(l)) {
                 if function_syms.contains(label) {
-                    if let Some((name, lines)) = current.take() {
-                        functions.insert(name, analyze(arch, &lines));
-                    }
+                    collected.extend(current.take());
                     current = Some((label.to_string(), Vec::new()));
                 } else if let Some((_, lines)) = &mut current {
                     lines.push(Line::Label(label.to_string()));
@@ -165,8 +224,7 @@ impl Listing {
                 let (directive, rest) = split_mnemonic(line);
                 match directive {
                     ".size" if rest.split(',').next().map(str::trim) == Some(name.as_str()) => {
-                        let (name, lines) = current.take().expect("inside a function");
-                        functions.insert(name, analyze(arch, &lines));
+                        collected.extend(current.take());
                     }
                     ".long" | ".word" | ".4byte" => {
                         if let Some(value) = parse_int(rest) {
@@ -185,9 +243,24 @@ impl Listing {
                 operands: split_operands(rest),
             }));
         }
-        if let Some((name, lines)) = current.take() {
-            functions.insert(name, analyze(arch, &lines));
-        }
+        collected.extend(current.take());
+
+        // Bodies of the functions the machine outliner created (`-Os`,
+        // `-Oz`): the flow analyses read them in place of the call.
+        let outlined: BTreeMap<&str, &[Line]> = collected
+            .iter()
+            .filter(|(name, _)| is_outlined(name))
+            .map(|(name, lines)| (name.as_str(), lines.as_slice()))
+            .collect();
+        let functions = collected
+            .iter()
+            .map(|(name, lines)| {
+                let mut metrics = analyze(arch, lines);
+                let expanded = expand_outlined(arch, lines, &outlined, 0);
+                flow::analyze(arch, name, &expanded, &mut metrics);
+                (name.clone(), metrics)
+            })
+            .collect();
         Self { functions }
     }
 
@@ -217,9 +290,25 @@ impl Listing {
     /// does not depend much on the inliner's mood. Trigger symbols are
     /// not descended into (unless `root` is one), so a wrapper is measured
     /// together with the library code it uses, and nothing else.
+    ///
+    /// `returned_encodings` is different: it is the union over `root` and
+    /// the functions whose result `root` returns unchanged (a wrapper
+    /// that only calls the library function, as at `-Oz`), since only
+    /// those are known to return what the row is about.
     pub fn closure(&self, root: &str) -> Metrics {
         let mut total = Metrics::default();
         self.accumulate(root, 1, &mut Vec::new(), &mut total);
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![root];
+        while let Some(name) = todo.pop() {
+            let Some(metrics) = self.functions.get(name) else {
+                continue;
+            };
+            if seen.insert(name) {
+                total.returned_encodings.extend(&metrics.returned_encodings);
+                todo.extend(metrics.returns_from.iter().map(String::as_str));
+            }
+        }
         total
     }
 
@@ -248,7 +337,7 @@ impl Listing {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Line {
     Label(String),
     Insn(Insn),
@@ -258,10 +347,81 @@ enum Line {
     DataSym(String),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Insn {
     mnemonic: String,
     operands: Vec<String>,
+}
+
+/// A function created by LLVM's machine outliner.
+fn is_outlined(sym: &str) -> bool {
+    sym.starts_with("OUTLINED_FUNCTION_")
+}
+
+/// `lines` with every call to an outlined function replaced by the body
+/// of that function (minus its return): what the code was before the
+/// outliner factored it. Used by the flow analyses, which follow values
+/// from one instruction to the next.
+fn expand_outlined(
+    arch: Arch,
+    lines: &[Line],
+    outlined: &BTreeMap<&str, &[Line]>,
+    depth: u32,
+) -> Vec<Line> {
+    let mut out = Vec::new();
+    for line in lines {
+        let body = match line {
+            Line::Insn(insn) if depth < 4 => match classify(arch, insn) {
+                Flow::Call { sym, tail } => outlined.get(sym.as_str()).map(|body| (*body, tail)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((body, tail)) = body else {
+            out.push(line.clone());
+            continue;
+        };
+        let mut body = expand_outlined(arch, body, outlined, depth + 1);
+        // the outlined function ends with its return, or with a tail call
+        // that was an ordinary call in the original code
+        let leaves = |insn: &Insn| match classify(arch, insn) {
+            Flow::Return => Some(None),
+            Flow::Call { sym, tail: true } => Some(Some(sym)),
+            _ => None,
+        };
+        if let Some(Line::Insn(last)) = body.last()
+            && let Some(leave) = leaves(last)
+        {
+            body.pop();
+            if let Some(sym) = leave {
+                body.push(Line::Insn(Insn {
+                    mnemonic: match arch {
+                        Arch::RiscV => "call",
+                        Arch::Arm => "bl",
+                    }
+                    .to_string(),
+                    operands: vec![sym],
+                }));
+            }
+        }
+        // labels of the body would be defined once per call site
+        out.extend(body.into_iter().filter(|l| !matches!(l, Line::Label(_))));
+        if tail {
+            // a tail call to an outlined function: its return is ours
+            out.push(Line::Insn(Insn {
+                mnemonic: match arch {
+                    Arch::RiscV => "ret",
+                    Arch::Arm => "bx",
+                }
+                .to_string(),
+                operands: match arch {
+                    Arch::RiscV => Vec::new(),
+                    Arch::Arm => vec!["lr".to_string()],
+                },
+            }));
+        }
+    }
+    out
 }
 
 fn is_symbol(s: &str) -> bool {
@@ -1079,12 +1239,11 @@ fn analyze(arch: Arch, lines: &[Line]) -> Metrics {
     metrics
 }
 
+mod flow;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const TRUE: u32 = 0xF692_3C8A;
-    const FALSE: u32 = 0x72A7_D88C;
 
     /// `GsBool::verify` as rustc 1.100 compiles it for riscv32imc at -O3.
     const RV_BOOL_VERIFY: &str = "

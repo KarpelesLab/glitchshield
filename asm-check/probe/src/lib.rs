@@ -8,6 +8,10 @@
 //!
 //! Conventions: `GsBool` crosses the boundary as its raw `u32`, protected
 //! state is passed by reference so its storage is opaque.
+//!
+//! The checker also reads this file as text: a public function of
+//! glitchshield that no wrapper here calls by name must be listed, with a
+//! reason, in `UNPROBED` of `../src/expect.rs`.
 #![no_std]
 // The wrappers are never called from C; `extern "C"` only gives them a
 // simple, stable calling convention to read in the listings.
@@ -15,8 +19,8 @@
 
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
-    CallStack, FlowSig, GsBool, SecState, SecSwitch, SecU32, SecU32Dual, SecU64, StepCounter,
-    counted, ct, gs_enum, gs_if, range_check, switch_default_attack,
+    CallStack, FlowSig, GsBool, Reason, SecState, SecSwitch, SecU32, SecU32Dual, SecU64,
+    StepCounter, counted, ct, gs_enum, gs_if, range_check, switch_default_attack,
 };
 
 gs_enum! {
@@ -52,7 +56,60 @@ pub extern "C" fn gs_probe_set_handler(handler: fn(glitchshield::Reason)) {
     glitchshield::set_glitch_handler(handler);
 }
 
+/// Makes `clear_glitch_handler` part of the image.
+#[cfg(not(feature = "link-handler"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_clear_handler() {
+    glitchshield::clear_glitch_handler();
+}
+
 // ---------------------------------------------------------------- GsBool
+
+/// The `const` encoder, at run time: only `black_box` keeps the mask
+/// from being recognised.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_bool_from_bool(b: bool) -> u32 {
+    GsBool::from_bool(b).to_raw()
+}
+
+/// The run-time encoder (`From<bool>`): mask in a volatile slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_bool_from(b: bool) -> u32 {
+    GsBool::from(b).to_raw()
+}
+
+/// The same on a comparison, which is how a `bool` usually arises.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_bool_from_compare(a: u32, b: u32) -> u32 {
+    GsBool::from(a < b).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_bool_assert_true_with(b: u32) {
+    GsBool::from_raw(b).assert_true_with(Reason::Step);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_bool_assert_false_with(b: u32) {
+    GsBool::from_raw(b).assert_false_with(Reason::Step);
+}
+
+/// The sealed word is a run-time value here; in an application it is a
+/// constant computed by `GsBool::seal`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_bool_unseal(b: u32, sealed: u32) -> u32 {
+    GsBool::from_raw(b).unseal(sealed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_bool_is_true(b: u32) -> bool {
+    GsBool::from_raw(b).is_true()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_bool_is_false(b: u32) -> bool {
+    GsBool::from_raw(b).is_false()
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_bool_verify(b: u32) {
@@ -161,6 +218,51 @@ pub extern "C" fn gs_probe_range_check(addr: usize, size: usize, base: usize, li
     range_check(addr, size, base, limit).to_raw()
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_neq(a: &SecU32, b: &SecU32) -> u32 {
+    a.neq(b).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_is_zero(a: &SecU32) -> u32 {
+    a.is_zero().to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_in_range_sec(
+    addr: &SecU32,
+    size: &SecU32,
+    base: &SecU32,
+    limit: &SecU32,
+) -> u32 {
+    addr.in_range_sec(size, base, limit).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_dec(v: &mut SecU32) {
+    v.dec();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_sub(out: &mut SecU32, a: &SecU32, b: &SecU32) {
+    *out = a.sub(b);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_xor_plain(out: &mut SecU32, a: &SecU32, plain: u32) {
+    *out = a.xor_plain(plain);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_shl(out: &mut SecU32, a: &SecU32, n: u8) {
+    *out = a.shl(n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32_shr(out: &mut SecU32, a: &SecU32, n: u8) {
+    *out = a.shr(n);
+}
+
 // ---------------------------------------------------- SecU64, SecU32Dual
 
 #[unsafe(no_mangle)]
@@ -183,7 +285,42 @@ pub extern "C" fn gs_probe_secu32dual_get(v: &SecU32Dual) -> u32 {
     v.get()
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32dual_set(v: &mut SecU32Dual, value: u32) {
+    v.set(value);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32dual_set_from(v: &mut SecU32Dual, value: &SecU32) {
+    v.set_from(value);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32dual_to_sec(out: &mut SecU32, v: &SecU32Dual) {
+    *out = v.to_sec();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32dual_eq(v: &SecU32Dual, other: &SecU32) -> u32 {
+    v.eq(other).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_secu32dual_eq_plain(v: &SecU32Dual, plain: u32) -> u32 {
+    v.eq_plain(plain).to_raw()
+}
+
 // -------------------------------------------------------------------- ct
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_ct_eq_distinct(candidate: &[u8], reference: &[u8]) -> u32 {
+    ct::eq_distinct(candidate, reference).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_ct_select_u64(cond: u32, if_true: u64, if_false: u64) -> u64 {
+    ct::select_u64(GsBool::from_raw(cond), if_true, if_false)
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_ct_eq(a: &[u8], b: &[u8]) -> u32 {
@@ -291,8 +428,23 @@ pub extern "C" fn gs_probe_switch_end(sw: &mut SecSwitch, expected: u32) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_switch_end_any(sw: &mut SecSwitch, a: u32, b: u32) {
+    sw.end_any(&[a, b]);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_step_verify(steps: &StepCounter, expected: u32) {
     steps.verify(expected);
+}
+
+/// A loop counted into an existing counter: nothing is verified here.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_step_track(steps: &mut StepCounter, data: &[u8]) -> u32 {
+    let mut acc = 0u32;
+    for byte in steps.track(data) {
+        acc = acc.wrapping_add(*byte as u32);
+    }
+    acc
 }
 
 // ------------------------------------------------------------- callstack
@@ -314,7 +466,64 @@ pub extern "C" fn gs_probe_callstack_enter(cs: &mut CallStack, func_id: u32) {
     guard.check();
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_callstack_expect_top(cs: &mut CallStack, func_id: u32) {
+    cs.expect_top(func_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_callstack_assert_ran(cs: &mut CallStack, func_id: u32) {
+    cs.assert_ran(func_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_callstack_disarm_verify(cs: &mut CallStack, token: u32) {
+    cs.disarm_verify(token);
+}
+
 // -------------------------------------------------------------- SecState
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_verify(state: &SecState<Lock>) {
+    state.verify();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_is_any(state: &SecState<Lock>) -> u32 {
+    state.is_any(&[Lock::Unlocked, Lock::Wiped]).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_eq(a: &SecState<Lock>, b: &SecState<Lock>) -> u32 {
+    a.eq(b).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_expect_any(state: &SecState<Lock>) {
+    state.expect_any(&[Lock::Unlocked, Lock::Wiped]);
+}
+
+/// Decoding for a `match`: the result is the variant's secure code.
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_get(state: &SecState<Lock>) -> u32 {
+    state.get() as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_set(state: &mut SecState<Lock>) {
+    state.set(Lock::Wiped);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_transition_from_any(state: &mut SecState<Lock>) {
+    state.transition_from_any(&[Lock::Locked, Lock::Unlocked], Lock::Wiped);
+}
+
+/// Returns the hardened decision itself (see `SecState::try_transition`).
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_state_try_transition(state: &mut SecState<Lock>) -> u32 {
+    state.try_transition(Lock::Locked, Lock::Unlocked).to_raw()
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_state_is(state: &SecState<Lock>) -> u32 {
@@ -341,4 +550,15 @@ pub extern "C" fn gs_probe_flowsig_update(sig: &mut FlowSig, step_id: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_flowsig_verify(sig: &FlowSig, expected: u32) {
     sig.verify(expected);
+}
+
+/// The live signature releases the sealed word (a run-time value here).
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_flowsig_unseal(sig: &FlowSig, expected: u32, sealed: u32) -> u32 {
+    sig.unseal(expected, sealed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_flowsig_suspend(sig: &mut FlowSig) -> u32 {
+    sig.suspend()
 }

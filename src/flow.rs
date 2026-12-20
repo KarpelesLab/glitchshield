@@ -118,15 +118,14 @@ pub mod __private {
         const INVALID: Reason = Reason::Branch;
         #[inline(always)]
         fn raw(self) -> u32 {
-            // branchless: mask through a black box, then arithmetic
-            GsBool::from_bool(self).to_raw()
+            // branchless: mask in a volatile slot, then arithmetic
+            crate::gsbool::encode_bool(self)
         }
         #[inline(always)]
         fn raw_complement(self) -> u32 {
             // Branchless, and in a different form from `raw`: the mask
             // is all-ones for `false` and selects from `!TRUE`.
-            let mask = core::hint::black_box((self as u32).wrapping_sub(1));
-            !TRUE ^ (mask & (TRUE ^ FALSE))
+            crate::gsbool::encode_bool_complement(self)
         }
     }
 
@@ -439,15 +438,24 @@ impl<I: Iterator> Iterator for Tracked<'_, I> {
 /// proves that the loop *header* ran `expected + 1` times; it cannot see
 /// a fault inside one body.
 ///
-/// Because the check lives in `Drop`, it also runs while unwinding from a
-/// panic in the loop body. With a handler that itself panics this would
-/// be a double panic; build with `panic = "abort"`, as embedded targets
-/// do, or do not panic inside guarded loops.
+/// # Panics in the loop body
+///
+/// The check lives in `Drop`, so it also runs while a panic unwinds out
+/// of the loop body (`panic = "unwind"` builds): the loop was left early,
+/// and the handler is called ([`Reason::Step`]) *during the unwinding*.
+/// A handler that returns then parks the thread in the containment loop;
+/// a handler that panics aborts the process (double panic). With
+/// `panic = "abort"`, as on embedded targets, none of this applies.
+///
+/// The cargo feature `unwind` (hosted builds only) skips the check while
+/// the thread is panicking, so the original panic propagates; see "Drop
+/// guards and panics" in the crate documentation for what that gives up.
 pub fn counted<I: IntoIterator>(iter: I, expected: u32) -> Counted<I::IntoIter> {
     Counted {
         inner: iter.into_iter(),
         steps: StepCounter::new(),
-        expected: SecU32::new(expected),
+        // run-time value: re-checked against a second copy
+        expected: SecU32::from(expected),
         exhausted: SecU32::new(GsBool::FALSE.to_raw()),
     }
 }
@@ -493,10 +501,10 @@ impl<I: Iterator> Iterator for Counted<I> {
 
 impl<I> Drop for Counted<I> {
     fn drop(&mut self) {
-        // The crate's own tests use a panicking handler: do not turn the
-        // unwinding of a failed test into an abort.
-        #[cfg(test)]
-        if std::thread::panicking() {
+        // Only ever true with the `unwind` feature, or in this crate's
+        // own tests (whose handler panics: do not turn the unwinding of
+        // a failed test into an abort).
+        if crate::unwinding() {
             return;
         }
         assert_bool(GsBool::from_raw(self.exhausted.get()), Reason::Step);
@@ -659,6 +667,23 @@ mod tests {
         assert_eq!(it.next(), None);
         it.exhausted.set(GsBool::TRUE.to_raw() ^ 1);
         it.finish();
+    }
+
+    /// The skip that `cfg(test)` and the `unwind` feature enable: a panic
+    /// in the body of a guarded loop propagates as itself. (The default
+    /// behaviour, without the skip, is covered by `tests/drop_guards.rs`.)
+    #[test]
+    fn counted_loop_body_panics() {
+        panic_on_glitch();
+        let caught = std::panic::catch_unwind(|| {
+            for x in counted(0..10u32, 10) {
+                if x == 3 {
+                    std::panic::resume_unwind(std::boxed::Box::new("body"));
+                }
+            }
+        });
+        let payload = caught.expect_err("the body panicked");
+        assert_eq!(payload.downcast_ref::<&str>().copied(), Some("body"));
     }
 
     #[test]

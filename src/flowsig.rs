@@ -79,10 +79,12 @@ impl FlowSig {
     pub fn update(&mut self, step_id: u32) {
         // SecU32's dual-domain machinery does the cross-checking:
         //   value domain:       rotl(v, 5) ^ id
-        //   complement domain:  rotl(!v, 5) ^ id  ==  !(rotl(v, 5) ^ id)
-        let id = SecU32::new(step_id);
+        //   complement domain:  !(rotl(!v, 5) ^ !id)  ==  !(rotl(v, 5) ^ id)
+        // The step ID is a plain operand: its complement is kept in a
+        // volatile slot of its own instead of being packed, from the one
+        // argument, into a protected value that then looks verified.
         let rotated = &(&self.sig << 5) | &(&self.sig >> 27);
-        self.sig = &rotated ^ &id;
+        self.sig = rotated.xor_plain(step_id);
     }
 
     /// Trigger ([`Reason::FlowSig`]) unless the signature equals

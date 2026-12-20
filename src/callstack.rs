@@ -139,7 +139,8 @@ impl<const N: usize> CallStack<N> {
         self.push(func_id);
         CallGuard {
             stack: self,
-            id: SecU32::new(func_id),
+            // run-time value: re-checked against a second copy
+            id: SecU32::from(func_id),
         }
     }
 
@@ -208,6 +209,20 @@ impl<const N: usize> Default for CallStack<N> {
 ///
 /// Like any `Drop`-based check, it is defeated by `core::mem::forget`
 /// (the stack then stays unbalanced and the *caller's* pop triggers).
+///
+/// # Panics in the guarded function
+///
+/// The guard also pops when a panic unwinds through it (`panic =
+/// "unwind"` builds): the guards are dropped innermost first, so a
+/// consistent stack stays balanced and the panic continues. If the stack
+/// is *not* consistent at that point, the pop calls the handler
+/// ([`Reason::CallStack`]) during the unwinding: a handler that returns
+/// parks the thread in the containment loop, one that panics aborts the
+/// process. The cargo feature `unwind` (hosted builds only) skips the pop
+/// while the thread is panicking instead, which lets the panic propagate
+/// in every case but leaves the stack unbalanced: call
+/// [`CallStack::reset`] after catching it. See "Drop guards and panics"
+/// in the crate documentation.
 #[derive(Debug)]
 pub struct CallGuard<'a, const N: usize = 16> {
     stack: &'a mut CallStack<N>,
@@ -243,10 +258,10 @@ impl<const N: usize> DerefMut for CallGuard<'_, N> {
 
 impl<const N: usize> Drop for CallGuard<'_, N> {
     fn drop(&mut self) {
-        // The crate's own tests use a panicking handler: do not turn the
-        // unwinding of a failed test into an abort.
-        #[cfg(test)]
-        if std::thread::panicking() {
+        // Only ever true with the `unwind` feature, or in this crate's
+        // own tests (whose handler panics: do not turn the unwinding of
+        // a failed test into an abort).
+        if crate::unwinding() {
             return;
         }
         let id = self.id.get();
@@ -364,6 +379,26 @@ mod tests {
         cs.push(ENUM_0);
         core::mem::forget(cs.enter(ENUM_1));
         cs.pop(ENUM_0);
+    }
+
+    /// The skip that `cfg(test)` and the `unwind` feature enable: the
+    /// panic propagates as itself, and the stack is left unbalanced.
+    /// (The default behaviour is covered by `tests/drop_guards.rs`.)
+    #[test]
+    fn guard_skips_the_pop_while_unwinding() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            let _guard = cs.enter(ENUM_0);
+            std::panic::resume_unwind(std::boxed::Box::new("body"));
+        }));
+        let payload = caught.expect_err("the body panicked");
+        assert_eq!(payload.downcast_ref::<&str>().copied(), Some("body"));
+        // not popped: still the function "executing"
+        cs.expect_top(ENUM_0);
+        cs.reset();
+        cs.push(ENUM_1);
+        cs.pop(ENUM_1);
     }
 
     #[test]

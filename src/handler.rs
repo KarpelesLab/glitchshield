@@ -20,7 +20,10 @@ use crate::volatile::barrier;
 /// Why the glitch handler was called.
 ///
 /// The discriminants are upstream's `GS_R_*` reason codes (`'G'`,`'S'` tag
-/// plus an index), available through [`Reason::code`].
+/// plus an index), available through [`Reason::code`]. Codes above
+/// `0x4753_0009` are additions of this port (upstream has no such
+/// reason); the enum is `#[non_exhaustive]`, so a handler that matches on
+/// it needs a wildcard arm.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u32)]
 #[non_exhaustive]
@@ -43,10 +46,21 @@ pub enum Reason {
     FlowSig = 0x4753_0008,
     /// Constant-time primitive cross-check failed.
     Ct = 0x4753_0009,
+    /// State-machine violation ([`SecState`](crate::SecState)): the
+    /// machine is not in the state the caller requires (illegal
+    /// transition, failed `expect`), or it holds a well-formed code that
+    /// is not a state at all.
+    ///
+    /// **Addition of this port** (first code after upstream's last one):
+    /// upstream has no state machine and no `GS_R_*` constant for it. A
+    /// broken value/complement pair in the storage of a state is still
+    /// [`Reason::SecVal`].
+    State = 0x4753_000A,
 }
 
 impl Reason {
-    /// The numeric reason code (identical to upstream's `GS_R_*`).
+    /// The numeric reason code (identical to upstream's `GS_R_*` for the
+    /// reasons upstream has).
     #[inline]
     pub const fn code(self) -> u32 {
         self as u32
@@ -405,6 +419,8 @@ mod tests {
     fn reason_codes_match_upstream() {
         assert_eq!(Reason::SecVal.code(), 0x4753_0001);
         assert_eq!(Reason::Ct.code(), 0x4753_0009);
+        // this port's additions continue the sequence
+        assert_eq!(Reason::State.code(), 0x4753_000A);
     }
 
     #[test]

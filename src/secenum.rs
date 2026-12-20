@@ -3,7 +3,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 
-use crate::gsbool::{GsBool, assert_bool};
+use crate::gsbool::{GsBool, assert_bool, assert_not_bool};
 use crate::handler::{Reason, glitch_trigger};
 use crate::secval::SecU32;
 
@@ -119,13 +119,25 @@ pub trait SecEnum: Copy + 'static {
 /// The state is stored as the variant's secure code in a
 /// [`SecU32`] (`value ‖ !value`, volatile). A fault therefore has to turn
 /// one code into another one at Hamming distance 8 or more, *coherently*
-/// in both halves, to go unnoticed; anything else triggers
-/// ([`Reason::SecVal`]) at the next use, including a stored code that is
-/// well-formed but is not a variant of `E`.
+/// in both halves, to go unnoticed; anything else triggers at the next
+/// use: [`Reason::SecVal`] for a broken value/complement pair,
+/// [`Reason::State`] for a stored code that is well-formed but is not a
+/// variant of `E`.
 ///
 /// Comparisons return a [`GsBool`] (feed it to [`gs_if!`](crate::gs_if)),
 /// and [`transition`](Self::transition) only moves from the state the
-/// caller says the machine must be in ([`Reason::Switch`] otherwise).
+/// caller says the machine must be in ([`Reason::State`] otherwise).
+///
+/// # Reason codes
+///
+/// | Situation | Reason |
+/// |---|---|
+/// | storage corrupted (`value ‖ !value` broken), or a new state that does not read back | [`Reason::SecVal`] |
+/// | stored code is not a variant of `E` | [`Reason::State`] |
+/// | [`expect`](Self::expect) / [`transition`](Self::transition) from the wrong state | [`Reason::State`] |
+///
+/// [`Reason::State`] is an addition of this port; earlier versions
+/// reported `Reason::Switch` and `Reason::SecVal` here.
 ///
 /// ```
 /// use glitchshield::{SecState, gs_enum, gs_if};
@@ -168,8 +180,14 @@ impl<E: SecEnum> SecState<E> {
     /// Not `const` (it goes through the [`SecEnum`] trait): in a `static`
     /// or `const`, use the `into_state()` function that
     /// [`gs_enum!`](crate::gs_enum) generates on the enum.
+    ///
+    /// The stored word is re-checked against a second copy of the code
+    /// (see [`SecU32::set`]).
     pub fn new(initial: E) -> Self {
-        Self::__from_code(initial.code())
+        Self {
+            code: SecU32::from(initial.code()),
+            _enum: PhantomData,
+        }
     }
 
     /// Support for [`gs_enum!`](crate::gs_enum). Not part of the public
@@ -182,14 +200,14 @@ impl<E: SecEnum> SecState<E> {
         }
     }
 
-    /// Check the storage integrity and that the stored code is a variant
-    /// of `E` ([`Reason::SecVal`] otherwise).
+    /// Check the storage integrity ([`Reason::SecVal`]) and that the
+    /// stored code is a variant of `E` ([`Reason::State`]).
     pub fn verify(&self) {
         let mut valid = GsBool::FALSE;
         for v in E::VARIANTS {
             valid = valid.or(self.code.eq_plain(v.code()));
         }
-        assert_bool(valid, Reason::SecVal);
+        assert_bool(valid, Reason::State);
     }
 
     /// Hardened "is the machine in `state`?".
@@ -215,15 +233,15 @@ impl<E: SecEnum> SecState<E> {
         self.code.eq(&other.code)
     }
 
-    /// Trigger ([`Reason::Switch`]) unless the machine is in `state`.
+    /// Trigger ([`Reason::State`]) unless the machine is in `state`.
     pub fn expect(&self, state: E) {
-        assert_bool(self.is(state), Reason::Switch);
+        assert_bool(self.is(state), Reason::State);
     }
 
-    /// Trigger ([`Reason::Switch`]) unless the machine is in one of
+    /// Trigger ([`Reason::State`]) unless the machine is in one of
     /// `states`.
     pub fn expect_any(&self, states: &[E]) {
-        assert_bool(self.is_any(states), Reason::Switch);
+        assert_bool(self.is_any(states), Reason::State);
     }
 
     /// Decode the current state, e.g. for a `match`.
@@ -239,7 +257,8 @@ impl<E: SecEnum> SecState<E> {
                 return v;
             });
         }
-        glitch_trigger(Reason::SecVal)
+        // well-formed, but not a state
+        glitch_trigger(Reason::State)
     }
 
     /// Move to `state` unconditionally.
@@ -249,7 +268,7 @@ impl<E: SecEnum> SecState<E> {
     }
 
     /// Guarded transition: the machine must be in `from`
-    /// ([`Reason::Switch`] otherwise), and moves to `to`.
+    /// ([`Reason::State`] otherwise), and moves to `to`.
     pub fn transition(&mut self, from: E, to: E) {
         self.expect(from);
         self.set(to);
@@ -264,13 +283,20 @@ impl<E: SecEnum> SecState<E> {
     /// Conditional transition: moves to `to` and returns
     /// [`GsBool::TRUE`] if the machine is in `from`; otherwise leaves it
     /// untouched and returns [`GsBool::FALSE`].
+    ///
+    /// The returned word is the hardened comparison itself, not a
+    /// constant chosen by the branch: the comparison is made once for the
+    /// answer and twice more by the redundant branch, and each arm
+    /// requires the answer to agree with it ([`Reason::Branch`]).
     pub fn try_transition(&mut self, from: E, to: E) -> GsBool {
+        let was = self.is(from);
         crate::gs_if!((self.is(from)) {
+            assert_bool(was, Reason::Branch);
             self.set(to);
-            GsBool::TRUE
         } else {
-            GsBool::FALSE
-        })
+            assert_not_bool(was, Reason::Branch);
+        });
+        was
     }
 }
 
@@ -368,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "glitch: Switch")]
+    #[should_panic(expected = "glitch: State")]
     fn illegal_transition() {
         panic_on_glitch();
         let mut s = SecState::new(Lock::Locked);
@@ -376,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "glitch: Switch")]
+    #[should_panic(expected = "glitch: State")]
     fn illegal_transition_any() {
         panic_on_glitch();
         let mut s = SecState::new(Lock::Locked);
@@ -384,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "glitch: Switch")]
+    #[should_panic(expected = "glitch: State")]
     fn unexpected_state() {
         panic_on_glitch();
         SecState::new(Lock::Locked).expect(Lock::Unlocked);
@@ -396,14 +422,14 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "glitch: SecVal")]
+    #[should_panic(expected = "glitch: State")]
     fn invalid_code_get() {
         panic_on_glitch();
         foreign().get();
     }
 
     #[test]
-    #[should_panic(expected = "glitch: SecVal")]
+    #[should_panic(expected = "glitch: State")]
     fn invalid_code_is() {
         panic_on_glitch();
         // must not answer "not locked"
@@ -411,24 +437,57 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "glitch: SecVal")]
+    #[should_panic(expected = "glitch: State")]
     fn invalid_code_try_transition() {
         panic_on_glitch();
         let _ = foreign().try_transition(Lock::Locked, Lock::Unlocked);
     }
 
     #[test]
-    #[should_panic(expected = "glitch: SecVal")]
+    #[should_panic(expected = "glitch: State")]
     fn invalid_code_eq() {
         panic_on_glitch();
         let _ = SecState::new(Lock::Locked).eq(&foreign());
     }
 
+    /// One bit away from a state, coherently in both halves: well-formed,
+    /// but not a state.
     #[test]
-    #[should_panic(expected = "glitch: SecVal")]
-    fn one_bit_flip() {
+    #[should_panic(expected = "glitch: State")]
+    fn one_bit_flip_in_both_halves() {
         panic_on_glitch();
         let s: SecState<Lock> = SecState::__from_code(ENUM_0 ^ 0x100);
         s.verify();
+    }
+
+    /// One bit flipped in the storage: the value/complement pair is
+    /// broken, which is a secure-value violation, not a state one.
+    #[test]
+    #[should_panic(expected = "glitch: SecVal")]
+    fn one_bit_flip_in_storage() {
+        panic_on_glitch();
+        let mut s = SecState::new(Lock::Locked);
+        s.code.flip_raw(0x100);
+        s.expect(Lock::Locked);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: SecVal")]
+    fn one_bit_flip_in_complement() {
+        panic_on_glitch();
+        let mut s = SecState::new(Lock::Locked);
+        s.code.flip_raw(1 << 40);
+        let _ = s.try_transition(Lock::Locked, Lock::Unlocked);
+    }
+
+    #[test]
+    fn try_transition_returns_the_decision() {
+        panic_on_glitch();
+        let mut s = SecState::new(Lock::Locked);
+        s.try_transition(Lock::Unlocked, Lock::Bricked)
+            .assert_false();
+        s.expect(Lock::Locked);
+        s.try_transition(Lock::Locked, Lock::Unlocked).assert_true();
+        s.expect(Lock::Unlocked);
     }
 }
