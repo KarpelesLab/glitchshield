@@ -13,6 +13,7 @@
 #[allow(dead_code)]
 mod abi;
 mod campaign;
+mod cost;
 mod cpu;
 mod elf;
 mod scenario;
@@ -20,6 +21,8 @@ mod scenario;
 mod selftest_algo;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cost;
 #[cfg(test)]
 mod tests_thumb;
 mod thumb;
@@ -30,6 +33,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use campaign::{Combined, Hit, Model, campaign, reference};
+use cost::{ConfigCost, ImageCost};
 use cpu::{Arch, Fault, Goal, Policy, Stop};
 use elf::Image;
 use scenario::{Role, SCENARIOS, Scenario};
@@ -64,6 +68,23 @@ USAGE: glitchshield-campaign [OPTIONS]
                         that runs, and of riscv32 with --arch all, where the
                         thumbv6m file defaults to baseline-thumbv6m.txt next
                         to it
+  --cost                measure instead of attacking: code size, static RAM,
+                        stack high-water mark, executed instructions (and
+                        Cortex-M0 cycles on thumbv6m) of every image on its
+                        fault-free runs, protected against unprotected. No
+                        fault is injected
+  --cost-baseline FILE  (implies --cost) the recorded cost of the gated
+                        images; the run fails when one of them costs more
+                        than that, beyond a tolerance of 2 % (sizes: and of
+                        16 bytes)
+  --write-cost-baseline FILE
+                        (implies --cost) record the measured cost in FILE
+  --cost-baseline-thumb FILE, --write-cost-baseline-thumb FILE
+                        the same for thumbv6m; with --arch all both default
+                        to cost-baseline-thumbv6m.txt next to the RV32 file
+  --cost-json FILE      also write the cost report to FILE as JSON (with or
+                        without --cost)
+  --top N               library functions listed per cost table [default: 10]
   --list N              successful fault sites listed per model [default: 30]
   --threads N           worker threads [default: number of CPUs, at most 8]
   --seed N              seed of the sampled models [default: 1]
@@ -76,7 +97,8 @@ USAGE: glitchshield-campaign [OPTIONS]
   -h, --help            this text
 
 Exit status: 0 pass, 1 a gated image lost to a single fault (more often than
-the baseline allows), 2 usage / build / simulator self-test error.
+the baseline allows) or, with --cost-baseline, costs more than its baseline
+allows, 2 usage / build / simulator self-test error.
 ";
 
 struct Options {
@@ -99,6 +121,13 @@ struct Options {
     seed: u64,
     firmware_dir: PathBuf,
     symbolize: bool,
+    cost: bool,
+    cost_baseline: Option<PathBuf>,
+    cost_baseline_thumb: Option<PathBuf>,
+    write_cost_baseline: Option<PathBuf>,
+    write_cost_baseline_thumb: Option<PathBuf>,
+    cost_json: Option<PathBuf>,
+    top: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,6 +184,13 @@ fn parse_args() -> Result<Options, String> {
     let mut seed = 1;
     let mut firmware_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../firmware");
     let mut symbolize = true;
+    let mut cost = false;
+    let mut cost_baseline = None;
+    let mut cost_baseline_thumb = None;
+    let mut write_cost_baseline = None;
+    let mut write_cost_baseline_thumb = None;
+    let mut cost_json = None;
+    let mut top = 10;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -210,6 +246,15 @@ fn parse_args() -> Result<Options, String> {
             "--seed" => seed = number(&arg, value(&arg)?)?,
             "--firmware-dir" => firmware_dir = value(&arg)?.into(),
             "--no-symbolize" => symbolize = false,
+            "--cost" => cost = true,
+            "--cost-baseline" => cost_baseline = Some(value(&arg)?.into()),
+            "--cost-baseline-thumb" => cost_baseline_thumb = Some(value(&arg)?.into()),
+            "--write-cost-baseline" => write_cost_baseline = Some(value(&arg)?.into()),
+            "--write-cost-baseline-thumb" => {
+                write_cost_baseline_thumb = Some(value(&arg)?.into());
+            }
+            "--cost-json" => cost_json = Some(value(&arg)?.into()),
+            "--top" => top = number(&arg, value(&arg)?)? as usize,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -248,6 +293,17 @@ fn parse_args() -> Result<Options, String> {
         seed,
         firmware_dir,
         symbolize,
+        cost: cost
+            || cost_baseline.is_some()
+            || cost_baseline_thumb.is_some()
+            || write_cost_baseline.is_some()
+            || write_cost_baseline_thumb.is_some(),
+        cost_baseline,
+        cost_baseline_thumb,
+        write_cost_baseline,
+        write_cost_baseline_thumb,
+        cost_json,
+        top,
     })
 }
 
@@ -738,6 +794,8 @@ struct VictimResult {
     rows: Vec<(u64, bool)>,
     /// Distinct successful single faults (models a + c).
     single: u64,
+    /// What its fault-free runs cost.
+    cost: ImageCost,
 }
 
 /// Results of one build configuration.
@@ -754,6 +812,14 @@ fn selected(scenario: &Scenario, options: &Options) -> bool {
                 .iter()
                 .any(|word| v.name.contains(word.as_str()))
         })
+}
+
+/// Index of `scenario` in [`SCENARIOS`].
+fn scenario_index(scenario: &Scenario) -> usize {
+    SCENARIOS
+        .iter()
+        .position(|s| s.title == scenario.title)
+        .expect("a scenario of SCENARIOS")
 }
 
 fn run_scenario(
@@ -773,9 +839,17 @@ fn run_scenario(
         println!("  input {}: {} {:02x?}", number + 1, case.label, case.input);
     }
 
+    let index = scenario_index(scenario);
     let mut traces = Vec::new();
+    let mut costs = Vec::new();
     for victim in scenario.victims {
         let all = sanity(victim.name, &get(victim.name)?.image, scenario)?;
+        costs.push(cost::measure(
+            victim.name,
+            victim.role,
+            index,
+            &get(victim.name)?.image,
+        )?);
         let lengths: Vec<String> = all.iter().map(|trace| trace.len().to_string()).collect();
         println!(
             "{}: every fault-free run matches the model ({} honest and {} attacker inputs); \
@@ -827,7 +901,7 @@ fn run_scenario(
         }
     }
 
-    for (v, victim) in scenario.victims.iter().enumerate() {
+    for (v, (victim, cost)) in scenario.victims.iter().zip(costs).enumerate() {
         let single = tallies[v]
             .iter()
             .filter(|(model, _)| model.is_single_fault_gate())
@@ -841,6 +915,7 @@ fn run_scenario(
                 .map(|(_, c)| (c.successes(), c.total.sampled))
                 .collect(),
             single,
+            cost,
         });
         if victim.role == Role::Unprotected {
             if single == 0 {
@@ -1058,8 +1133,140 @@ fn trace(path: &Path, input: [u8; abi::INPUT_LEN]) -> Result<(), String> {
     writeln!(out, "debug {:08x?}", machine.debug).map_err(|e| e.to_string())
 }
 
-/// The whole campaign for one instruction set. Returns the exit status.
-fn run_arch(arch: Arch, options: &Options) -> u8 {
+/// `--cost`: build every configuration and measure the fault-free runs
+/// of every image. Returns the exit status and the measurements.
+fn run_cost_arch(arch: Arch, options: &Options) -> (u8, Vec<ConfigCost>) {
+    let target = arch.target();
+    // As for the fault baselines: the file of the architecture that
+    // runs, and with `--arch all` the Thumb one sits next to the RV32 one.
+    let alone = options.archs.len() == 1;
+    let file = |main: &Option<PathBuf>, thumb: &Option<PathBuf>| match arch {
+        Arch::Riscv32 => main.clone(),
+        Arch::Thumbv6m => thumb
+            .clone()
+            .or_else(|| main.clone().filter(|_| alone))
+            .or_else(|| {
+                let sibling = main.as_ref()?.parent()?;
+                Some(sibling.join("cost-baseline-thumbv6m.txt"))
+            }),
+    };
+    let baseline_path = file(&options.cost_baseline, &options.cost_baseline_thumb);
+    let write_path = file(
+        &options.write_cost_baseline,
+        &options.write_cost_baseline_thumb,
+    );
+    let baseline = match baseline_path
+        .as_deref()
+        .map(|path| cost::read_baseline(path, arch))
+    {
+        Some(Ok(baseline)) => Some(baseline),
+        Some(Err(message)) => {
+            eprintln!("error: {message}");
+            return (2, Vec::new());
+        }
+        None => None,
+    };
+
+    let started = Instant::now();
+    println!("glitchshield cost measurement");
+    println!(
+        "{} | target {target} | fault-free runs, no fault is injected",
+        rustc_version()
+    );
+    let mut configs = Vec::new();
+    for config in &options.configs {
+        let measured = (|| {
+            let built = build_firmware(&options.firmware_dir, config, arch)?;
+            let selftest_image = built
+                .get("selftest")
+                .ok_or("the firmware build did not produce 'selftest'")?;
+            selftest(&selftest_image.image)
+                .map_err(|e| format!("simulator self-test FAILED: {e}"))?;
+            let mut images = Vec::new();
+            for scenario in SCENARIOS.iter().filter(|s| selected(s, options)) {
+                for victim in scenario.victims {
+                    let image = &built
+                        .get(victim.name)
+                        .ok_or(format!(
+                            "the firmware build did not produce '{}'",
+                            victim.name
+                        ))?
+                        .image;
+                    sanity(victim.name, image, scenario)?;
+                    images.push(cost::measure(
+                        victim.name,
+                        victim.role,
+                        scenario_index(scenario),
+                        image,
+                    )?);
+                }
+            }
+            Ok::<_, String>(images)
+        })();
+        match measured {
+            Ok(images) => {
+                cost::print_config(arch, config, &images, options.top);
+                configs.push(ConfigCost {
+                    config: config.clone(),
+                    images,
+                });
+            }
+            Err(message) => {
+                eprintln!("error: {}: {message}", config.label());
+                return (2, configs);
+            }
+        }
+    }
+
+    println!(
+        "
+=== cost summary: {target}, per image and configuration ==="
+    );
+    println!("(fault-free runs, worst input; xN: over the unprotected image of the scenario)");
+    cost::print_summary(arch, &configs, true);
+    if arch == Arch::Thumbv6m {
+        cost::print_budget(&configs);
+    }
+    println!(
+        "
+[total: {:.1}s]",
+        started.elapsed().as_secs_f64()
+    );
+
+    if let Some(path) = &write_path {
+        if let Err(message) = cost::write_baseline(path, arch, &configs) {
+            eprintln!("error: {message}");
+            return (2, configs);
+        }
+        println!(
+            "
+COST GATE: baseline written to {}",
+            path.display()
+        );
+        return (0, configs);
+    }
+    let status = match &baseline {
+        Some(baseline) if !cost::gate(arch, &configs, baseline) => 1,
+        _ => 0,
+    };
+    (status, configs)
+}
+
+/// The whole campaign for one instruction set. Returns the exit status
+/// and what the fault-free runs cost.
+fn run_arch(arch: Arch, options: &Options) -> (u8, Vec<ConfigCost>) {
+    let (status, results) = run_campaign_arch(arch, options);
+    let costs = results
+        .into_iter()
+        .map(|result| ConfigCost {
+            config: result.config,
+            images: result.victims.into_iter().map(|v| v.cost).collect(),
+        })
+        .collect();
+    (status, costs)
+}
+
+fn run_campaign_arch(arch: Arch, options: &Options) -> (u8, Vec<ConfigResult>) {
     let target = arch.target();
     // `--baseline` is the file of the architecture that runs; with
     // `--arch all` it is the RV32 one and the Thumb one sits next to it.
@@ -1088,7 +1295,7 @@ fn run_arch(arch: Arch, options: &Options) -> u8 {
         Some(Ok(baseline)) => Some(baseline),
         Some(Err(message)) => {
             eprintln!("error: {message}");
-            return 2;
+            return (2, Vec::new());
         }
         None => None,
     };
@@ -1108,7 +1315,7 @@ fn run_arch(arch: Arch, options: &Options) -> u8 {
             Ok(result) => results.push(result),
             Err(message) => {
                 eprintln!("error: {message}");
-                return 2;
+                return (2, results);
             }
         }
     }
@@ -1126,15 +1333,25 @@ fn run_arch(arch: Arch, options: &Options) -> u8 {
             format!("{successes}{}", if sampled { "*" } else { "" })
         });
     }
+    println!("\n=== cost of the fault-free runs (worst input; the details: --cost) ===");
+    println!("(xN: over the unprotected image of the scenario)");
+    let costs: Vec<ConfigCost> = results
+        .iter()
+        .map(|result| ConfigCost {
+            config: result.config.clone(),
+            images: result.victims.iter().map(|v| v.cost.clone()).collect(),
+        })
+        .collect();
+    cost::print_summary(arch, &costs, true);
     println!("\n[total: {:.1}s]", started.elapsed().as_secs_f64());
 
     if let Some(path) = &write_path {
         if let Err(message) = write_baseline(path, arch, &results) {
             eprintln!("error: {message}");
-            return 2;
+            return (2, results);
         }
         println!("\nGATE: baseline written to {}", path.display());
-        return 0;
+        return (0, results);
     }
 
     println!("\nGATE: distinct successful single faults (models a + c) on the gated images");
@@ -1172,10 +1389,10 @@ fn run_arch(arch: Arch, options: &Options) -> u8 {
     }
     if failed {
         println!("GATE: FAIL");
-        1
+        (1, results)
     } else {
         println!("GATE: pass");
-        0
+        (0, results)
     }
 }
 
@@ -1205,7 +1422,26 @@ fn main() -> ExitCode {
         eprintln!("error: --write-baseline records a full run: no --quick, no --only");
         return ExitCode::from(2);
     }
+    let writes =
+        options.write_cost_baseline.is_some() || options.write_cost_baseline_thumb.is_some();
+    if writes && (options.quick || !options.only.is_empty()) {
+        eprintln!("error: --write-cost-baseline records a full run: no --quick, no --only");
+        return ExitCode::from(2);
+    }
+    if options.cost
+        && (options.baseline.is_some()
+            || options.baseline_thumb.is_some()
+            || options.write_baseline.is_some()
+            || options.write_baseline_thumb.is_some())
+    {
+        eprintln!(
+            "error: --cost injects no fault: the fault baselines (--baseline, \
+             --write-baseline) belong to a run without it"
+        );
+        return ExitCode::from(2);
+    }
 
+    let mut costs = Vec::new();
     let mut status = 0;
     for (index, arch) in options.archs.iter().enumerate() {
         // The RV32 target is not looked for: without it the firmware
@@ -1233,10 +1469,23 @@ fn main() -> ExitCode {
                 arch.name()
             );
         }
-        match run_arch(*arch, &options) {
-            2 => return ExitCode::from(2),
-            code => status = status.max(code),
+        let (code, measured) = if options.cost {
+            run_cost_arch(*arch, &options)
+        } else {
+            run_arch(*arch, &options)
+        };
+        if code == 2 {
+            return ExitCode::from(2);
         }
+        status = status.max(code);
+        costs.push((*arch, measured));
+    }
+    if let Some(path) = &options.cost_json {
+        if let Err(e) = std::fs::write(path, cost::json(&costs)) {
+            eprintln!("error: {}: {e}", path.display());
+            return ExitCode::from(2);
+        }
+        println!("\ncost report written to {}", path.display());
     }
     ExitCode::from(status)
 }

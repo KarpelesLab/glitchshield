@@ -411,6 +411,42 @@ pub fn disasm(raw: u32, pc: u32) -> String {
     }
 }
 
+/// Clock cycles of one instruction on a Cortex-M0, from the "Cortex-M0
+/// instruction summary" of the Cortex-M0 Technical Reference Manual (ARM
+/// DDI 0432C, table 3-1), zero wait states. `taken` is whether a
+/// conditional branch is taken.
+///
+/// * move, add, subtract, compare, logical, shift, rotate, extend,
+///   reverse, `adr`, `cps`, `nop`, `yield`, `sev`: 1;
+/// * `add pc, rm` and `mov pc, rm`: 3;
+/// * `muls`: 1 (the fast multiplier; the small one takes 32, and the
+///   cost report counts the multiplications so that it can be added);
+/// * every load and store of one register: 2;
+/// * `push`, `stm`, `ldm`, `pop` without `pc`: 1 + N registers;
+/// * `pop` with `pc`: 4 + N, where N counts `pc` too;
+/// * `b<cond>`: 3 taken, 1 not taken; `b`, `bx`, `blx`: 3; `bl`: 4;
+/// * `mrs`, `msr`, `dsb`, `dmb`, `isb`: 4; `wfe`, `wfi`: 2 (plus the wait);
+/// * `svc`, `bkpt`, `udf`: 0 here. The manual gives no figure (they
+///   raise an exception), and they end the simulated run.
+pub fn cycles_m0(i: &TInsn, taken: bool) -> u32 {
+    use TOp::*;
+    let registers = i.imm.count_ones();
+    match i.op {
+        AddHi | MovHi if i.rd == 15 => 3,
+        LdrLit | StrR | StrhR | StrbR | LdrsbR | LdrR | LdrhR | LdrbR | LdrshR | StrI | LdrI
+        | StrbI | LdrbI | StrhI | LdrhI | StrSp | LdrSp => 2,
+        Pop if i.imm & (1 << 15) != 0 => 4 + registers,
+        Push | Pop | Stm | Ldm => 1 + registers,
+        BCond if taken => 3,
+        B | Bx | Blx => 3,
+        Bl => 4,
+        Mrs | Msr | Dsb | Dmb | Isb => 4,
+        Wfe | Wfi => 2,
+        Svc | Bkpt | Udf | Undefined => 0,
+        _ => 1,
+    }
+}
+
 /// Barrel shifter of the register-controlled shifts: the result and the
 /// carry out, for a shift amount of 0..=255.
 #[inline(always)]
@@ -492,7 +528,7 @@ impl Machine {
 
     /// `ConditionPassed`.
     #[inline(always)]
-    fn condition(&self, cond: u8) -> bool {
+    pub(crate) fn condition(&self, cond: u8) -> bool {
         let (n, z) = (self.flag(FLAG_N), self.flag(FLAG_Z));
         let (c, v) = (self.flag(FLAG_C), self.flag(FLAG_V));
         let base = match cond >> 1 {
