@@ -175,32 +175,37 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # ---------------------------------------------------------------
-      # PLACEHOLDER: replace with the campaign's quick command once
-      # `campaign/` has landed. It must exit non-zero on an undetected
-      # fault and finish within a few minutes.
-      CAMPAIGN_CMD: cargo run --release --manifest-path campaign/Cargo.toml -- --quick
+      # Quick regression gate: fails if the protected firmware loses to
+      # more single faults than campaign/baseline.txt records.
+      CAMPAIGN_CMD: cargo run --release --manifest-path campaign/runner/Cargo.toml -- --quick --baseline campaign/baseline.txt
       # Extra rustup targets the campaign needs (comma separated).
-      CAMPAIGN_TARGETS: riscv32imc-unknown-none-elf,thumbv7em-none-eabi
+      CAMPAIGN_TARGETS: riscv32imc-unknown-none-elf
+      # The baseline counts depend on code generation: keep this in step
+      # with the rustc version recorded in campaign/baseline.txt.
+      CAMPAIGN_TOOLCHAIN: "1.100.0"
       # ---------------------------------------------------------------
     steps:
       - uses: actions/checkout@v7
       - name: detect campaign/
         id: detect
         run: |
-          if [ -f campaign/Cargo.toml ]; then
+          if [ -f campaign/runner/Cargo.toml ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::campaign/Cargo.toml not found, skipping the fault-injection campaign"
+            echo "::notice::campaign/runner/Cargo.toml not found, skipping the fault-injection campaign"
           fi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         if: steps.detect.outputs.present == 'true'
         with:
+          toolchain: ${{ env.CAMPAIGN_TOOLCHAIN }}
           targets: ${{ env.CAMPAIGN_TARGETS }}
       - uses: Swatinem/rust-cache@v2
         if: steps.detect.outputs.present == 'true'
         with:
-          workspaces: campaign
+          workspaces: |
+            campaign/runner
+            campaign/firmware
       - name: run the campaign
         if: steps.detect.outputs.present == 'true'
         run: ${{ env.CAMPAIGN_CMD }}
