@@ -606,8 +606,8 @@ pub fn counted<I: IntoIterator>(iter: I, expected: u32) -> Counted<I::IntoIter> 
 /// ```
 ///
 /// Like every function that returns a plain value, its result is only
-/// as good as the call: let the caller prove that the routine containing
-/// the loop ran ([`CallStack::assert_ran`](crate::CallStack::assert_ran)).
+/// as good as the call: record a step of a [`Permit`](crate::Permit) in
+/// the routine that contains the loop, and let the caller require it.
 pub fn counted_fold<const ROUNDS: u32, T: Copy + PartialEq>(
     init: T,
     mut round: impl FnMut(u32, T) -> T,

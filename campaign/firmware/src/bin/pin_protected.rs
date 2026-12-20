@@ -15,17 +15,14 @@
 //! * a `Permit` accumulated along the path (attempt paid, PIN accepted)
 //!   and spent inside the unlock routine: the unlock command is sealed
 //!   under it (`Permit::unseal`),
-//! * `CallStack` push/pop and `assert_ran`.
 #![no_std]
 #![no_main]
 
 use glitchshield::consts::*;
-use glitchshield::{CallStack, Permit, Reason, SecBytes, SecU32, gs_if, set_glitch_handler};
+use glitchshield::{Permit, Reason, SecBytes, SecU32, gs_if, set_glitch_handler};
 use glitchshield_campaign_firmware::abi::{MAX_TRIES, PIN_LEN, STORED_PIN, UNLOCK_MAGIC};
 use glitchshield_campaign_firmware::{exit, pin_byte, report_detected, report_locked, unlock_with};
 
-const ID_VERIFY: u32 = ENUM_3; // function IDs
-const ID_UNLOCK: u32 = ENUM_4;
 const AUTH_INIT: u32 = ENUM_8; // permit: start value and steps
 const STEP_PAID: u32 = ENUM_9;
 const STEP_PIN: u32 = ENUM_10;
@@ -39,7 +36,6 @@ static REFERENCE_PIN: SecBytes<PIN_LEN> = SecBytes::new(STORED_PIN);
 
 struct Device {
     tries: SecU32,
-    calls: CallStack,
     permit: Permit,
 }
 
@@ -53,14 +49,11 @@ fn on_glitch(reason: Reason) {
 /// a wrong word (see `Permit`).
 #[inline(never)]
 fn do_unlock(dev: &mut Device) {
-    dev.calls.push(ID_UNLOCK);
     unlock_with(dev.permit.unseal(AUTH_UNLOCK, SEALED_UNLOCK));
-    dev.calls.pop(ID_UNLOCK);
 }
 
 #[inline(never)]
 fn verify(dev: &mut Device, pin: &SecBytes<PIN_LEN>) {
-    dev.calls.push(ID_VERIFY);
     dev.permit.begin(AUTH_INIT);
 
     // refuse when no tries are left (dual-checked comparison)
@@ -76,7 +69,6 @@ fn verify(dev: &mut Device, pin: &SecBytes<PIN_LEN>) {
 
     gs_if!((ok) {
         do_unlock(dev);
-        dev.calls.assert_ran(ID_UNLOCK);
         dev.tries.set(MAX_TRIES);
     } else {
         // `ok` must be a VALID false: anything else is an attack, not a
@@ -87,7 +79,6 @@ fn verify(dev: &mut Device, pin: &SecBytes<PIN_LEN>) {
 
     // the counter must still be intact before we leave
     dev.tries.verify();
-    dev.calls.pop(ID_VERIFY);
 }
 
 #[unsafe(no_mangle)]
@@ -96,7 +87,6 @@ pub extern "C" fn main() -> ! {
 
     let mut dev = Device {
         tries: SecU32::new(MAX_TRIES),
-        calls: CallStack::new(),
         permit: Permit::new(),
     };
 
@@ -104,6 +94,5 @@ pub extern "C" fn main() -> ! {
     let pin = SecBytes::<PIN_LEN>::from_fn(pin_byte);
 
     verify(&mut dev, &pin);
-    dev.calls.assert_ran(ID_VERIFY);
     exit()
 }

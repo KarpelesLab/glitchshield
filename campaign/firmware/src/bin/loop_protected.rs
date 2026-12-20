@@ -14,10 +14,10 @@
 //!   inside one body, and a routine of its own builds the address of
 //!   the key slot again instead of sharing a (possibly corrupted) one
 //!   with the loop that wrote;
-//! * the stretch and the wipe are registered in a `CallStack`, and
-//!   `main` checks with `assert_ran` that each one really ran;
-//! * "wiped" is signalled with a word sealed under a `Permit` that
-//!   needs both the wipe and the hardened verdict of the read-back.
+//! * the stretch and the wipe each record a step of a `Permit` when
+//!   they are done: `main` requires the first one before it publishes
+//!   the key, and "wiped" is signalled with a word sealed under the
+//!   whole path (stretch, wipe, hardened verdict of the read-back).
 //!
 //! Same attacker goals as `loop_unprotected`: a key stretched with
 //! FEWER rounds published, or "wiped" signalled over a key slot that
@@ -27,20 +27,19 @@
 
 use glitchshield::consts::*;
 use glitchshield::{
-    CallStack, GsBool, Permit, Reason, SecU32, StepCounter, counted, counted_fold,
-    set_glitch_handler,
+    GsBool, Permit, Reason, SecU32, StepCounter, counted, counted_fold, set_glitch_handler,
 };
 use glitchshield_campaign_firmware::abi::{ACT_WIPED, KEYSLOT_LEN, STRETCH_ROUNDS, stretch_round};
 use glitchshield_campaign_firmware::{
     action, exit, input_byte, keyslot_read, keyslot_write, publish, report_detected,
 };
 
-const ID_STRETCH: u32 = ENUM_3; // function IDs
-const ID_WIPE: u32 = ENUM_4;
 const AUTH_INIT: u32 = ENUM_8; // permit: start value and steps
+const STEP_STRETCHED: u32 = ENUM_11;
+const AUTH_STRETCHED: u32 = Permit::expect(AUTH_INIT, &[STEP_STRETCHED]);
 const STEP_WIPED: u32 = ENUM_9;
 const STEP_CLEAN: u32 = ENUM_10;
-const AUTH_WIPED: u32 = Permit::expect(AUTH_INIT, &[STEP_WIPED, STEP_CLEAN]);
+const AUTH_WIPED: u32 = Permit::expect(AUTH_INIT, &[STEP_STRETCHED, STEP_WIPED, STEP_CLEAN]);
 /// The "wiped" word, sealed: it is nowhere in this image.
 const SEALED_WIPED: u32 = Permit::seal(AUTH_WIPED, ACT_WIPED);
 
@@ -49,16 +48,14 @@ fn on_glitch(reason: Reason) {
 }
 
 #[inline(never)]
-fn stretch(calls: &mut CallStack, password: u32) -> u32 {
-    calls.push(ID_STRETCH);
+fn stretch(permit: &mut Permit, password: u32) -> u32 {
     let key = counted_fold::<STRETCH_ROUNDS, _>(password, |_, key| stretch_round(key));
-    calls.pop(ID_STRETCH);
+    permit.step(STEP_STRETCHED);
     key
 }
 
 #[inline(never)]
-fn wipe(calls: &mut CallStack) {
-    calls.push(ID_WIPE);
+fn wipe(permit: &mut Permit) {
     let mut left = KEYSLOT_LEN;
     let expected = left as u32;
 
@@ -69,7 +66,7 @@ fn wipe(calls: &mut CallStack) {
         steps.next(); // last statement of the body
     }
     steps.verify(expected);
-    calls.pop(ID_WIPE);
+    permit.step(STEP_WIPED);
 }
 
 /// Read the key slot back: is every byte zero now? The hardened answer
@@ -86,18 +83,15 @@ fn read_back() -> GsBool {
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
     set_glitch_handler(on_glitch);
-    let mut calls = CallStack::new();
     let mut permit = Permit::new();
 
     let password = u32::from_le_bytes([input_byte(0), input_byte(1), input_byte(2), input_byte(3)]);
-    let key = stretch(&mut calls, password);
-    calls.assert_ran(ID_STRETCH);
+    permit.begin(AUTH_INIT);
+    let key = stretch(&mut permit, password);
+    permit.check(AUTH_STRETCHED); // the stretch ran
     publish(key);
 
-    permit.begin(AUTH_INIT);
-    wipe(&mut calls);
-    calls.assert_ran(ID_WIPE);
-    permit.step(STEP_WIPED);
+    wipe(&mut permit);
 
     let clean = read_back();
     permit.grant(STEP_CLEAN, clean);

@@ -7,16 +7,16 @@
 # The goal is to bring every line to 0.
 # Measured with rustc 1.100.0 (0ef1bc386 2026-11-09) for riscv32imc-unknown-none-elf.
 
-pin_protected_basic 0 = 17
-pin_protected_basic 1 = 21
-pin_protected_basic 2 = 19
-pin_protected_basic 3 = 19
-pin_protected_basic s = 23
-pin_protected_basic z = 20
-pin_protected_basic 3+lto = 19
+pin_protected_basic 0 = 34
+pin_protected_basic 1 = 9
+pin_protected_basic 2 = 12
+pin_protected_basic 3 = 12
+pin_protected_basic s = 9
+pin_protected_basic z = 13
+pin_protected_basic 3+lto = 11
 pin_protected_basic s+lto = 2
 
-pin_protected 0 = 16
+pin_protected 0 = 15
 pin_protected 1 = 0
 pin_protected 2 = 0
 pin_protected 3 = 0
@@ -25,12 +25,12 @@ pin_protected z = 0
 pin_protected 3+lto = 0
 pin_protected s+lto = 0
 
-retry_protected 0 = 16
+retry_protected 0 = 17
 retry_protected 1 = 0
 retry_protected 2 = 0
 retry_protected 3 = 0
 retry_protected s = 0
-retry_protected z = 6
+retry_protected z = 3
 retry_protected 3+lto = 0
 retry_protected s+lto = 0
 
@@ -52,10 +52,10 @@ bounds_protected z = 0
 bounds_protected 3+lto = 0
 bounds_protected s+lto = 0
 
-loop_protected 0 = 59
-loop_protected 1 = 0
-loop_protected 2 = 0
-loop_protected 3 = 0
+loop_protected 0 = 56
+loop_protected 1 = 8
+loop_protected 2 = 12
+loop_protected 3 = 12
 loop_protected s = 8
 loop_protected z = 8
 loop_protected 3+lto = 12

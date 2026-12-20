@@ -30,37 +30,36 @@
 //!
 //! ## Drop guards and panics
 //!
-//! [`CallStack::enter`] and [`counted`] return guards that check in
-//! `Drop`. A `no_std` crate cannot tell a normal scope exit from a panic
-//! unwinding through the scope, so by default **the check runs in both
-//! cases**:
+//! [`counted`] returns a guard that checks in `Drop`. A `no_std` crate
+//! cannot tell a normal scope exit from a panic unwinding through the
+//! scope, so by default **the check runs in both cases**:
 //!
 //! * With `panic = "abort"` (what embedded targets use) nothing unwinds
 //!   and the question does not arise.
-//! * With `panic = "unwind"`, a panic that leaves a guarded scope is
-//!   handled as the early exit it is. A [`CallGuard`] pops its function
-//!   as usual, so a consistent stack stays balanced and the panic goes
-//!   on; a [`Counted`] loop that did not finish calls the glitch handler
-//!   ([`Reason::Step`]). The handler then runs *during* the unwinding:
-//!   if it returns, the thread parks in the containment loop for good,
-//!   and if it panics, the process aborts (a panic in a destructor
-//!   during unwinding). Either is a contained reaction; neither lets the
-//!   original panic be caught.
+//! * With `panic = "unwind"`, a panic that leaves a guarded loop is
+//!   handled as the early exit it is: a [`Counted`] loop that did not
+//!   finish calls the glitch handler ([`Reason::Step`]). The handler then
+//!   runs *during* the unwinding: if it returns, the thread parks in the
+//!   containment loop for good, and if it panics, the process aborts (a
+//!   panic in a destructor during unwinding). Either is a contained
+//!   reaction; neither lets the original panic be caught.
 //! * The cargo feature **`unwind`** (hosted builds: it links `std`) makes
-//!   both guards skip their check while the thread is panicking, so that
-//!   the original panic propagates and can be caught or reported, e.g.
-//!   in the test suite of an application. It trades detection for that:
-//!   a fault that diverts execution into a panic inside a guarded scope
-//!   is no longer seen by the guard, and a `CallStack` is left unbalanced
-//!   (later checks on it trigger; call [`CallStack::reset`] after
-//!   catching such a panic). Do not enable it in production firmware,
+//!   the guard skip its check while the thread is panicking, so that the
+//!   original panic propagates and can be caught or reported, e.g. in the
+//!   test suite of an application. It trades detection for that: a fault
+//!   that diverts execution into a panic inside a guarded loop is no
+//!   longer seen by the guard. Do not enable it in production firmware,
 //!   and, like `link-handler`, never from a library.
+//!
+//! [`CallStack`]: #
+//! [`CallStack::enter`]: #
+//! [`CallStack::disarm_verify`]: #
+//! [`CallGuard`]: #
 #![no_std]
 
 #[cfg(any(test, feature = "unwind"))]
 extern crate std;
 
-mod callstack;
 pub mod consts;
 pub mod ct;
 mod flow;
@@ -74,7 +73,6 @@ mod secenum;
 mod secval;
 mod volatile;
 
-pub use callstack::{CallGuard, CallStack};
 #[doc(hidden)]
 pub use flow::__private;
 pub use flow::{

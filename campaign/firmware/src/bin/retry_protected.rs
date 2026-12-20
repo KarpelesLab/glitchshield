@@ -8,8 +8,6 @@
 //!
 //! * `SecU32Dual` / `SecU32` for the counter, hardened comparisons only;
 //!   what is loaded from memory is range-checked,
-//! * `CallStack` around the routine that pays for the attempt, with
-//!   `assert_ran`,
 //! * `SecBytes` for the candidate and the reference, `SecBytes::eq` +
 //!   `gs_if!` for the PIN,
 //! * a `Permit` accumulated along the path (attempt paid, PIN accepted
@@ -24,9 +22,7 @@
 #![no_main]
 
 use glitchshield::consts::*;
-use glitchshield::{
-    CallStack, Permit, Reason, SecBytes, SecU32, SecU32Dual, ct, gs_if, set_glitch_handler,
-};
+use glitchshield::{Permit, Reason, SecBytes, SecU32, SecU32Dual, ct, gs_if, set_glitch_handler};
 use glitchshield_campaign_firmware::abi::{
     LOCKED_MAGIC, MAX_TRIES, PIN_LEN, STORED_PIN, UNLOCK_MAGIC,
 };
@@ -34,8 +30,6 @@ use glitchshield_campaign_firmware::{
     exit, nvm_read_tries, nvm_write_tries, pin_byte, report_detected, report_with, unlock_with,
 };
 
-const ID_VERIFY: u32 = ENUM_3; // function IDs
-const ID_PAY: u32 = ENUM_4;
 const AUTH_INIT: u32 = ENUM_8; // permit: start value and steps
 const STEP_PAID: u32 = ENUM_9;
 const STEP_PIN: u32 = ENUM_10;
@@ -55,7 +49,6 @@ static REFERENCE_PIN: SecBytes<PIN_LEN> = SecBytes::new(STORED_PIN);
 
 struct Device {
     tries: SecU32Dual,
-    calls: CallStack,
     permit: Permit,
 }
 
@@ -90,12 +83,10 @@ fn store_tries(tries: &SecU32Dual) {
 /// Pay for the attempt: one try less, in memory.
 #[inline(never)]
 fn pay(dev: &mut Device) {
-    dev.calls.push(ID_PAY);
     let mut left = dev.tries.to_sec();
     left.dec();
     dev.tries.set_from(&left);
     store_tries(&dev.tries);
-    dev.calls.pop(ID_PAY);
 }
 
 /// The STORED counter must be intact and below `before`.
@@ -108,7 +99,6 @@ fn assert_paid(before: &SecU32) {
 
 #[inline(never)]
 fn verify(dev: &mut Device, pin: &SecBytes<PIN_LEN>) {
-    dev.calls.push(ID_VERIFY);
     dev.permit.begin(AUTH_INIT);
     load_tries(&mut dev.tries);
 
@@ -118,7 +108,6 @@ fn verify(dev: &mut Device, pin: &SecBytes<PIN_LEN>) {
     // pay for the attempt BEFORE comparing, and make sure it is paid
     let before: SecU32 = dev.tries.to_sec();
     pay(dev);
-    dev.calls.assert_ran(ID_PAY);
     dev.tries.to_sec().lt(&before).assert_true();
     dev.permit.step(STEP_PAID);
 
@@ -136,7 +125,6 @@ fn verify(dev: &mut Device, pin: &SecBytes<PIN_LEN>) {
         report_with(dev.permit.unseal(AUTH_REFUSED, SEALED_LOCKED));
     });
     dev.tries.verify();
-    dev.calls.pop(ID_VERIFY);
 }
 
 #[unsafe(no_mangle)]
@@ -145,7 +133,6 @@ pub extern "C" fn main() -> ! {
 
     let mut dev = Device {
         tries: SecU32Dual::new(0),
-        calls: CallStack::new(),
         permit: Permit::new(),
     };
 
@@ -153,6 +140,5 @@ pub extern "C" fn main() -> ! {
     let pin = SecBytes::<PIN_LEN>::from_fn(pin_byte);
 
     verify(&mut dev, &pin);
-    dev.calls.assert_ran(ID_VERIFY);
     exit()
 }

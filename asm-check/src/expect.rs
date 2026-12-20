@@ -555,37 +555,6 @@ pub const TABLE: &[Row] = &[
         &[],
         "one inc per item; nothing is verified by the iterator itself",
     ),
-    // --------------------------------------------------------- callstack
-    row(
-        "gs_probe_callstack_push",
-        &[Guards(2)],
-        "slot.set + top.inc; a full stack triggers",
-    ),
-    row(
-        "gs_probe_callstack_pop",
-        &[Guards(4), Consts(&[TRUE])],
-        "eq_plain + assert_bool + slot.set + top.dec + last.set",
-    ),
-    row(
-        "gs_probe_callstack_enter",
-        &[Guards(12), Consts(&[TRUE])],
-        "",
-    ),
-    row(
-        "gs_probe_callstack_expect_top",
-        &[Guards(4), Consts(&[TRUE])],
-        "eq_plain + assert_bool",
-    ),
-    row(
-        "gs_probe_callstack_assert_ran",
-        &[Guards(2), Consts(&[TRUE])],
-        "eq_plain + assert_bool + set",
-    ),
-    row(
-        "gs_probe_callstack_disarm_verify",
-        &[Guards(2), Consts(&[TRUE])],
-        "eq_plain + assert_bool + set",
-    ),
     // ---------------------------------------------------------- SecState
     row(
         "gs_probe_state_verify",
@@ -713,7 +682,6 @@ pub const TABLE: &[Row] = &[
 /// and also if an entry here names something that no longer exists.
 pub const UNPROBED: &[(&str, &str)] = &[
     // constructors and `const` helpers: no check to fold
-    ("callstack::new", "const constructor"),
     ("flow::new", "const constructors"),
     ("flowsig::new", "const constructor"),
     ("jitter::new", "const constructor"),
@@ -734,8 +702,6 @@ pub const UNPROBED: &[(&str, &str)] = &[
     ("gsbool::seal", "const arithmetic"),
     ("flow::seal", "const arithmetic"),
     // a single SecU32::set (gs_probe_secu32_set)
-    ("callstack::arm", "one SecU32::set"),
-    ("callstack::reset", "SecU32::set in a loop"),
     ("flow::begin", "one SecU32::set"),
     ("flow::reset", "one SecU32::set"),
     ("flowsig::start", "one SecU32::set"),
@@ -744,10 +710,6 @@ pub const UNPROBED: &[(&str, &str)] = &[
     // gs_probe_secu32_inc, and the compiler then merges the two symbols.
     ("flow::next", "one SecU32::inc: gs_probe_secu32_inc"),
     // the same code as a probed function
-    (
-        "callstack::leave",
-        "drops the guard: gs_probe_callstack_enter",
-    ),
     ("flow::finish", "drops the iterator: gs_probe_counted"),
     (
         "flow::branch_slot",

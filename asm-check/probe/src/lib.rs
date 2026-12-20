@@ -19,8 +19,8 @@
 
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
-    CallStack, FlowSig, GsBool, Jitter, Permit, Reason, SecBytes, SecState, SecSwitch, SecU32,
-    SecU32Dual, SecU64, StepCounter, counted, counted_fold, ct, gs_enum, gs_if, range_check,
+    FlowSig, GsBool, Jitter, Permit, Reason, SecBytes, SecState, SecSwitch, SecU32, SecU32Dual,
+    SecU64, StepCounter, counted, counted_fold, ct, gs_enum, gs_if, range_check,
     switch_default_attack,
 };
 
@@ -490,40 +490,6 @@ pub extern "C" fn gs_probe_step_track(steps: &mut StepCounter, data: &[u8]) -> u
         acc = acc.wrapping_add(*byte as u32);
     }
     acc
-}
-
-// ------------------------------------------------------------- callstack
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_callstack_push(cs: &mut CallStack, func_id: u32) {
-    cs.push(func_id);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_callstack_pop(cs: &mut CallStack, func_id: u32) {
-    cs.pop(func_id);
-}
-
-/// `enter` pushes, `check` re-reads the top, dropping the guard pops.
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_callstack_enter(cs: &mut CallStack, func_id: u32) {
-    let mut guard = cs.enter(func_id);
-    guard.check();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_callstack_expect_top(cs: &mut CallStack, func_id: u32) {
-    cs.expect_top(func_id);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_callstack_assert_ran(cs: &mut CallStack, func_id: u32) {
-    cs.assert_ran(func_id);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_callstack_disarm_verify(cs: &mut CallStack, token: u32) {
-    cs.disarm_verify(token);
 }
 
 // -------------------------------------------------------------- SecState
