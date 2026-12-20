@@ -138,6 +138,16 @@ pub fn report_locked() {
     unsafe { ptr::write_volatile(MMIO_STATUS as usize as *mut u32, LOCKED_MAGIC) }
 }
 
+/// Write `word` to the status register: the "wrong PIN" report when the
+/// caller supplies the status word itself, typically unsealed from the
+/// path that leads to the refusal (`Permit::unseal`), so that the word is
+/// nowhere in the image. Any other word says nothing.
+#[inline(always)]
+pub fn report_with(word: u32) {
+    // SAFETY: device register.
+    unsafe { ptr::write_volatile(MMIO_STATUS as usize as *mut u32, word) }
+}
+
 /// Reaction to a detected fault: report it, never come back.
 pub fn report_detected(code: u32) -> ! {
     loop {

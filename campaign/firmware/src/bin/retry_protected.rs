@@ -6,11 +6,15 @@
 //! into a `SecU32Dual`, decremented through a `SecU32`, written back and
 //! read back BEFORE the PIN is compared:
 //!
-//! * `SecU32Dual` / `SecU32` for the counter, hardened comparisons only,
+//! * `SecU32Dual` / `SecU32` for the counter, hardened comparisons only;
+//!   what is loaded from memory is range-checked,
 //! * `CallStack` around the routine that pays for the attempt, with
-//!   `assert_ran`, and `FlowSig` over the whole path,
-//! * `ct::eq_distinct` + `gs_if!` for the PIN, the unlock command sealed
-//!   under the decision,
+//!   `assert_ran`,
+//! * `SecBytes` for the candidate and the reference, `SecBytes::eq` +
+//!   `gs_if!` for the PIN,
+//! * a `Permit` accumulated along the path (attempt paid, PIN accepted
+//!   or refused): the unlock command is sealed under it, and so is
+//!   the "wrong PIN" status word, under the permit of the refused path,
 //! * at the point of use (just before the verdict is given), the STORED
 //!   counter is read again and must be below what was loaded.
 //!
@@ -21,48 +25,63 @@
 
 use glitchshield::consts::*;
 use glitchshield::{
-    CallStack, FlowSig, GsBool, Reason, SecU32, SecU32Dual, ct, flowsig_expect, gs_if,
-    set_glitch_handler,
+    CallStack, Permit, Reason, SecBytes, SecU32, SecU32Dual, ct, gs_if, set_glitch_handler,
 };
-use glitchshield_campaign_firmware::abi::{MAX_TRIES, PIN_LEN, STORED_PIN, UNLOCK_MAGIC};
+use glitchshield_campaign_firmware::abi::{
+    LOCKED_MAGIC, MAX_TRIES, PIN_LEN, STORED_PIN, UNLOCK_MAGIC,
+};
 use glitchshield_campaign_firmware::{
-    exit, nvm_read_tries, nvm_write_tries, pin_byte, report_detected, report_locked, unlock_with,
+    exit, nvm_read_tries, nvm_write_tries, pin_byte, report_detected, report_with, unlock_with,
 };
 
 const ID_VERIFY: u32 = ENUM_3; // function IDs
 const ID_PAY: u32 = ENUM_4;
-const SIG_INIT: u32 = ENUM_8; // flow-signature constants
+const AUTH_INIT: u32 = ENUM_8; // permit: start value and steps
 const STEP_PAID: u32 = ENUM_9;
-const STEP_CMP: u32 = ENUM_10;
-const STEP_OK: u32 = ENUM_11;
-const SIG_REJECTED: u32 = flowsig_expect(SIG_INIT, &[STEP_PAID, STEP_CMP]);
-const SIG_ACCEPTED: u32 = flowsig_expect(SIG_INIT, &[STEP_PAID, STEP_CMP, STEP_OK]);
+const STEP_PIN: u32 = ENUM_10;
+/// The permit after the legitimate path: it releases the value that the
+/// counter is reset to, then (spent once) the unlock command.
+const AUTH_RESET: u32 = Permit::expect(AUTH_INIT, &[STEP_PAID, STEP_PIN]);
+const SEALED_MAX_TRIES: u32 = Permit::seal(AUTH_RESET, MAX_TRIES);
+const AUTH_UNLOCK: u32 = Permit::expect(AUTH_INIT, &[STEP_PAID, STEP_PIN, Permit::SPENT]);
+const SEALED_UNLOCK: u32 = Permit::seal(AUTH_UNLOCK, UNLOCK_MAGIC);
+/// The permit of the other answer: attempt paid, PIN refused.
+const AUTH_REFUSED: u32 = Permit::expect(AUTH_INIT, &[STEP_PAID, Permit::refused(STEP_PIN)]);
+/// The "wrong PIN" status word, sealed under it: a verdict is an answer
+/// to a guess, and must not be obtainable without paying for the guess.
+const SEALED_LOCKED: u32 = Permit::seal(AUTH_REFUSED, LOCKED_MAGIC);
 
-static REFERENCE_PIN: [u8; PIN_LEN] = STORED_PIN;
-const SEALED_UNLOCK: u32 = GsBool::seal(UNLOCK_MAGIC);
+static REFERENCE_PIN: SecBytes<PIN_LEN> = SecBytes::new(STORED_PIN);
 
 struct Device {
     tries: SecU32Dual,
     calls: CallStack,
-    sig: FlowSig,
+    permit: Permit,
 }
 
 fn on_glitch(reason: Reason) {
     report_detected(reason.code())
 }
 
-/// Load the stored counter. The two stored words must be complements.
+/// Load the stored counter. The two stored words must be complements,
+/// and the value one that the device can have stored.
+#[inline(never)]
 fn load_tries(tries: &mut SecU32Dual) {
     let (value, complement) = nvm_read_tries();
     ct::eq_u32(value, !complement).assert_true();
     tries.set(value);
     tries.eq_plain(!complement).assert_true();
+    tries.to_sec().le_plain(MAX_TRIES).assert_true();
 }
 
-/// Write the counter back and check what the memory now holds.
+/// Write the counter back (only a value that the device can have) and
+/// check what the memory now holds. The two
+/// stored words come from two reads of the protected counter: the
+/// complement is never derived from a plain copy of the value.
+#[inline(never)]
 fn store_tries(tries: &SecU32Dual) {
-    let value = tries.get();
-    nvm_write_tries(value, !value);
+    tries.to_sec().le_plain(MAX_TRIES).assert_true();
+    nvm_write_tries(tries.get(), !tries.get());
     let (stored, complement) = nvm_read_tries();
     tries.eq_plain(stored).assert_true();
     tries.eq_plain(!complement).assert_true();
@@ -80,6 +99,7 @@ fn pay(dev: &mut Device) {
 }
 
 /// The STORED counter must be intact and below `before`.
+#[inline(never)]
 fn assert_paid(before: &SecU32) {
     let (stored, complement) = nvm_read_tries();
     ct::eq_u32(stored, !complement).assert_true();
@@ -87,9 +107,9 @@ fn assert_paid(before: &SecU32) {
 }
 
 #[inline(never)]
-fn verify(dev: &mut Device, pin: &[u8; PIN_LEN]) {
+fn verify(dev: &mut Device, pin: &SecBytes<PIN_LEN>) {
     dev.calls.push(ID_VERIFY);
-    dev.sig.start(SIG_INIT);
+    dev.permit.begin(AUTH_INIT);
     load_tries(&mut dev.tries);
 
     // refuse when no tries are left
@@ -100,24 +120,20 @@ fn verify(dev: &mut Device, pin: &[u8; PIN_LEN]) {
     pay(dev);
     dev.calls.assert_ran(ID_PAY);
     dev.tries.to_sec().lt(&before).assert_true();
-    dev.sig.update(STEP_PAID);
+    dev.permit.step(STEP_PAID);
 
-    let ok = ct::eq_distinct(pin, &REFERENCE_PIN);
-    dev.sig.update(STEP_CMP);
+    let ok = REFERENCE_PIN.eq(pin);
+    dev.permit.grant(STEP_PIN, ok);
 
     gs_if!((ok) {
-        ok.assert_true();
-        dev.sig.update(STEP_OK);
-        dev.sig.verify(SIG_ACCEPTED);
-        dev.tries.set(MAX_TRIES);
+        dev.tries.set(dev.permit.unseal(AUTH_RESET, SEALED_MAX_TRIES));
         store_tries(&dev.tries);
-        unlock_with(ok.unseal(SEALED_UNLOCK));
+        unlock_with(dev.permit.unseal(AUTH_UNLOCK, SEALED_UNLOCK));
     } else {
         ok.assert_false();
-        dev.sig.verify(SIG_REJECTED);
         // the verdict is only given for an attempt that was counted
         assert_paid(&before);
-        report_locked();
+        report_with(dev.permit.unseal(AUTH_REFUSED, SEALED_LOCKED));
     });
     dev.tries.verify();
     dev.calls.pop(ID_VERIFY);
@@ -130,13 +146,11 @@ pub extern "C" fn main() -> ! {
     let mut dev = Device {
         tries: SecU32Dual::new(0),
         calls: CallStack::new(),
-        sig: FlowSig::new(),
+        permit: Permit::new(),
     };
 
-    let mut pin = [0u8; PIN_LEN];
-    for (i, byte) in pin.iter_mut().enumerate() {
-        *byte = pin_byte(i);
-    }
+    // two copies of the candidate, each byte read twice
+    let pin = SecBytes::<PIN_LEN>::from_fn(pin_byte);
 
     verify(&mut dev, &pin);
     dev.calls.assert_ran(ID_VERIFY);

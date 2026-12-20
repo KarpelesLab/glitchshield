@@ -6,8 +6,11 @@
 //!
 //! * `gs_enum!` + `SecState` for the session;
 //! * `SecSwitch` around the command `match`, exactly as its
-//!   documentation shows (`case` in the arm, `end` after the `match`);
-//! * `ct::eq_distinct` and `gs_if!` for the login;
+//!   documentation shows (`on` before the `match`, `enter` at the top
+//!   of the arm, `leave` after it, and the word of the one action that
+//!   nothing else authorizes sealed under its case);
+//! * `SecBytes` for the candidate and the reference, `SecBytes::eq` and
+//!   `gs_if!` for the login;
 //! * the two state-dependent actions (open the session, export) sealed
 //!   under their decision (`GsBool::unseal`) and re-checked at the point
 //!   of use.
@@ -23,7 +26,7 @@
 #![no_main]
 
 use glitchshield::{
-    GsBool, Reason, SecState, SecSwitch, ct, gs_enum, gs_if, set_glitch_handler,
+    GsBool, Reason, SecBytes, SecState, SecSwitch, gs_enum, gs_if, set_glitch_handler,
     switch_default_attack,
 };
 use glitchshield_campaign_firmware::abi::{
@@ -44,9 +47,12 @@ gs_enum! {
     }
 }
 
-static REFERENCE_PIN: [u8; PIN_LEN] = STORED_PIN;
+static REFERENCE_PIN: SecBytes<PIN_LEN> = SecBytes::new(STORED_PIN);
 const SEALED_OPEN: u32 = GsBool::seal(ACT_OPEN);
 const SEALED_EXPORT: u32 = GsBool::seal(ACT_EXPORT);
+/// RESET is authorized by its case alone: its action word is sealed
+/// under that case.
+const SEALED_RESET: u32 = SecSwitch::seal(CMD_RESET as u32, ACT_RESET);
 
 // The command codes as the `match` sees them.
 const PING: u32 = CMD_PING as u32;
@@ -58,8 +64,8 @@ fn on_glitch(reason: Reason) {
     report_detected(reason.code())
 }
 
-fn login(session: &mut SecState<Session>, pin: &[u8; PIN_LEN]) {
-    let ok = ct::eq_distinct(pin, &REFERENCE_PIN);
+fn login(session: &mut SecState<Session>, pin: &SecBytes<PIN_LEN>) {
+    let ok = REFERENCE_PIN.eq(pin);
     gs_if!((ok) {
         ok.assert_true();
         session.transition(Session::Locked, Session::Open);
@@ -83,28 +89,28 @@ fn export(session: &SecState<Session>) {
 }
 
 #[inline(never)]
-fn dispatch(session: &mut SecState<Session>, command: u32, pin: &[u8; PIN_LEN]) {
-    let mut switch = SecSwitch::new();
+fn dispatch(session: &mut SecState<Session>, command: u32, pin: &SecBytes<PIN_LEN>) {
+    let mut switch = SecSwitch::on(command);
     match command {
         PING => {
-            switch.case(PING);
+            switch.enter(PING);
             action(ACT_PING);
         }
         LOGIN => {
-            switch.case(LOGIN);
+            switch.enter(LOGIN);
             login(session, pin);
         }
         EXPORT => {
-            switch.case(EXPORT);
+            switch.enter(EXPORT);
             export(session);
         }
         RESET => {
-            switch.case(RESET);
-            action(ACT_RESET);
+            switch.enter(RESET);
+            action(switch.unseal(RESET, SEALED_RESET));
         }
         _ => switch_default_attack(),
     }
-    switch.end(command);
+    switch.leave(command);
     session.verify();
 }
 
@@ -112,10 +118,8 @@ fn dispatch(session: &mut SecState<Session>, command: u32, pin: &[u8; PIN_LEN]) 
 pub extern "C" fn main() -> ! {
     set_glitch_handler(on_glitch);
 
-    let mut pin = [0u8; PIN_LEN];
-    for (i, byte) in pin.iter_mut().enumerate() {
-        *byte = pin_byte(i);
-    }
+    // two copies of the candidate, each byte read twice
+    let pin = SecBytes::<PIN_LEN>::from_fn(pin_byte);
 
     let mut session = SecState::new(Session::Locked);
     dispatch(&mut session, input_byte(4) as u32, &pin);
