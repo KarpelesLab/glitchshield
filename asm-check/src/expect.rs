@@ -413,20 +413,9 @@ pub const TABLE: &[Row] = &[
     ),
     row("gs_probe_state_is", &[Guards(1), BranchFree], ""),
     row(
-        "gs_probe_state_is_any",
-        &[Guards(2), Consts(&[TRUE, FALSE, !TRUE]), BranchFree],
-        "",
-    ),
-    row("gs_probe_state_eq", &[Guards(1), BranchFree], ""),
-    row(
         "gs_probe_state_expect",
         &[Guards(2), Consts(&[TRUE])],
         "is + assert_bool (Reason::State)",
-    ),
-    row(
-        "gs_probe_state_expect_any",
-        &[Guards(3), Consts(&[TRUE, FALSE, !TRUE])],
-        "is_any + assert_bool (Reason::State)",
     ),
     row(
         "gs_probe_state_get",
@@ -437,16 +426,6 @@ pub const TABLE: &[Row] = &[
     row(
         "gs_probe_state_transition",
         &[Guards(2), Consts(&[TRUE])],
-        "",
-    ),
-    row(
-        "gs_probe_state_transition_from_any",
-        &[Guards(3), Consts(&[TRUE, FALSE, !TRUE])],
-        "",
-    ),
-    row(
-        "gs_probe_state_try_transition",
-        &[Guards(8), BOOL_DUAL, BranchFree],
         "",
     ),
     row(

@@ -286,21 +286,6 @@ pub extern "C" fn gs_probe_state_verify(state: &SecState<Lock>) {
     state.verify();
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_state_is_any(state: &SecState<Lock>) -> u32 {
-    state.is_any(&[Lock::Unlocked, Lock::Wiped]).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_state_eq(a: &SecState<Lock>, b: &SecState<Lock>) -> u32 {
-    a.eq(b).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_state_expect_any(state: &SecState<Lock>) {
-    state.expect_any(&[Lock::Unlocked, Lock::Wiped]);
-}
-
 /// Decoding for a `match`: the result is the variant's secure code.
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_state_get(state: &SecState<Lock>) -> u32 {
@@ -310,17 +295,6 @@ pub extern "C" fn gs_probe_state_get(state: &SecState<Lock>) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_state_set(state: &mut SecState<Lock>) {
     state.set(Lock::Wiped);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_state_transition_from_any(state: &mut SecState<Lock>) {
-    state.transition_from_any(&[Lock::Locked, Lock::Unlocked], Lock::Wiped);
-}
-
-/// Returns the hardened decision itself (see `SecState::try_transition`).
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_state_try_transition(state: &mut SecState<Lock>) -> u32 {
-    state.try_transition(Lock::Locked, Lock::Unlocked).to_raw()
 }
 
 #[unsafe(no_mangle)]

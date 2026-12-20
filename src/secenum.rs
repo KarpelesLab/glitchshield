@@ -3,7 +3,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 
-use crate::gsbool::{GsBool, assert_bool, assert_not_bool};
+use crate::gsbool::{GsBool, assert_bool};
 use crate::handler::{Reason, glitch_trigger};
 use crate::secval::SecU32;
 
@@ -159,9 +159,7 @@ pub trait SecEnum: Copy + 'static {
 /// lock.expect(Lock::Unlocked);
 /// lock.is(Lock::Locked).assert_false();
 ///
-/// // Leaving a state only if the machine is in it:
-/// lock.try_transition(Lock::Locked, Lock::Bricked).assert_false();
-/// lock.try_transition(Lock::Unlocked, Lock::Locked).assert_true();
+/// lock.transition(Lock::Unlocked, Lock::Locked);
 ///
 /// // Decoding for a `match`; the codes stay Hamming-distant in the enum.
 /// match lock.get() {
@@ -210,27 +208,12 @@ impl<E: SecEnum> SecState<E> {
     /// Hardened "is the machine in `state`?".
     ///
     /// A stored code that is none of the states is not `state` either:
-    /// the answer is then FALSE, here and in [`is_any`](Self::is_any) and
-    /// [`eq`](Self::eq). Where "not in `state`" grants something, ask
+    /// the answer is then FALSE. Where "not in `state`" grants something, ask
     /// for the state that grants it instead, or use
     /// [`expect`](Self::expect) / [`verify`](Self::verify), which refuse
     /// such a code.
     pub fn is(&self, state: E) -> GsBool {
         self.code.eq(state.code())
-    }
-
-    /// Hardened "is the machine in one of `states`?".
-    pub fn is_any(&self, states: &[E]) -> GsBool {
-        let mut found = GsBool::FALSE;
-        for s in states {
-            found = found.either(self.code.eq(s.code()));
-        }
-        found
-    }
-
-    /// Hardened equality of two state machines' states.
-    pub fn eq(&self, other: &Self) -> GsBool {
-        self.code.eq(&other.code)
     }
 
     /// Record the current state as a step of `flow`: the stored code
@@ -244,12 +227,6 @@ impl<E: SecEnum> SecState<E> {
     /// Trigger ([`Reason::State`]) unless the machine is in `state`.
     pub fn expect(&self, state: E) {
         assert_bool(self.is(state), Reason::State);
-    }
-
-    /// Trigger ([`Reason::State`]) unless the machine is in one of
-    /// `states`.
-    pub fn expect_any(&self, states: &[E]) {
-        assert_bool(self.is_any(states), Reason::State);
     }
 
     /// Decode the current state, e.g. for a `match`.
@@ -279,31 +256,6 @@ impl<E: SecEnum> SecState<E> {
     pub fn transition(&mut self, from: E, to: E) {
         self.expect(from);
         self.set(to);
-    }
-
-    /// Guarded transition from any of `from` to `to`.
-    pub fn transition_from_any(&mut self, from: &[E], to: E) {
-        self.expect_any(from);
-        self.set(to);
-    }
-
-    /// Conditional transition: moves to `to` and returns
-    /// [`GsBool::TRUE`] if the machine is in `from`; otherwise leaves it
-    /// untouched and returns [`GsBool::FALSE`].
-    ///
-    /// The returned word is the hardened comparison itself, not a
-    /// constant chosen by the branch: the comparison is made once for the
-    /// answer and twice more by the redundant branch, and each arm
-    /// requires the answer to agree with it ([`Reason::Branch`]).
-    pub fn try_transition(&mut self, from: E, to: E) -> GsBool {
-        let was = self.is(from);
-        crate::gs_if!((self.is(from)) {
-            assert_bool(was, Reason::Branch);
-            self.set(to);
-        } else {
-            assert_not_bool(was, Reason::Branch);
-        });
-        was
     }
 }
 
@@ -372,19 +324,10 @@ mod tests {
         assert_eq!(s.get(), Lock::Locked);
         assert_eq!(s.is(Lock::Locked), GsBool::TRUE);
         assert_eq!(s.is(Lock::Unlocked), GsBool::FALSE);
-        assert_eq!(s.is_any(&[Lock::Unlocked, Lock::Locked]), GsBool::TRUE);
-        assert_eq!(s.is_any(&[Lock::Unlocked, Lock::Bricked]), GsBool::FALSE);
-        assert_eq!(s.is_any(&[]), GsBool::FALSE);
-        assert_eq!(s.eq(&GLOBAL), GsBool::FALSE);
 
         s.transition(Lock::Locked, Lock::Unlocked);
         s.expect(Lock::Unlocked);
-        assert_eq!(s.eq(&GLOBAL), GsBool::TRUE);
-        assert_eq!(s.try_transition(Lock::Locked, Lock::Bricked), GsBool::FALSE);
-        s.expect(Lock::Unlocked);
-        assert_eq!(s.try_transition(Lock::Unlocked, Lock::Locked), GsBool::TRUE);
-        s.expect_any(&[Lock::Locked, Lock::Bricked]);
-        s.transition_from_any(&[Lock::Unlocked, Lock::Locked], Lock::Bricked);
+        s.transition(Lock::Unlocked, Lock::Bricked);
         assert_eq!(s.get(), Lock::Bricked);
         s.set(Lock::Locked);
         assert_eq!(s.get(), Lock::Locked);
@@ -410,14 +353,6 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "glitch: State")]
-    fn illegal_transition_any() {
-        panic_on_glitch();
-        let mut s = SecState::new(Lock::Locked);
-        s.transition_from_any(&[Lock::Unlocked, Lock::Bricked], Lock::Locked);
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: State")]
     fn unexpected_state() {
         panic_on_glitch();
         SecState::new(Lock::Locked).expect(Lock::Unlocked);
@@ -435,22 +370,13 @@ mod tests {
         foreign().get();
     }
 
-    /// A code that is no state is none of the states: `is` and `eq`
-    /// answer FALSE without looking for it. `verify`, `expect` and `get`
+    /// A code that is no state is none of the states: `is` answers
+    /// FALSE without looking for it. `verify`, `expect` and `get`
     /// are what refuses it.
     #[test]
     fn invalid_code_is_no_state() {
         panic_on_glitch();
         assert_eq!(foreign().is(Lock::Locked), GsBool::FALSE);
-        assert_eq!(
-            foreign().is_any(&[Lock::Locked, Lock::Unlocked]),
-            GsBool::FALSE
-        );
-        assert_eq!(SecState::new(Lock::Locked).eq(&foreign()), GsBool::FALSE);
-        assert_eq!(
-            foreign().try_transition(Lock::Locked, Lock::Unlocked),
-            GsBool::FALSE
-        );
     }
 
     #[test]
@@ -487,17 +413,6 @@ mod tests {
         panic_on_glitch();
         let mut s = SecState::new(Lock::Locked);
         s.code.flip_raw(1 << 40);
-        let _ = s.try_transition(Lock::Locked, Lock::Unlocked);
-    }
-
-    #[test]
-    fn try_transition_returns_the_decision() {
-        panic_on_glitch();
-        let mut s = SecState::new(Lock::Locked);
-        s.try_transition(Lock::Unlocked, Lock::Bricked)
-            .assert_false();
-        s.expect(Lock::Locked);
-        s.try_transition(Lock::Locked, Lock::Unlocked).assert_true();
-        s.expect(Lock::Unlocked);
+        let _ = s.is(Lock::Locked);
     }
 }
