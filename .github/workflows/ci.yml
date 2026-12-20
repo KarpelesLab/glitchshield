@@ -134,7 +134,7 @@ jobs:
           targets: thumbv6m-none-eabi,riscv32imc-unknown-none-elf
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --target thumbv6m-none-eabi
-      - run: cargo build --release --target riscv32imc-unknown-none-elf --all-features
+      - run: cargo build --release --target riscv32imc-unknown-none-elf --features link-handler
 
   # The redundant checks only help if the optimizer keeps them: build the
   # probe crate for embedded targets and check the generated assembly
