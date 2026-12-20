@@ -4,11 +4,11 @@
 # configuration. The gate fails when a configuration exceeds its line.
 # A missing line means 0. The goal is to bring every line to 0.
 # Measured with rustc 1.100.0 (0ef1bc386 2026-11-09) for riscv32imc-unknown-none-elf.
-0 = 82
-1 = 13
-2 = 14
-3 = 14
-s = 18
-z = 18
-3+lto = 6
-s+lto = 11
+0 = 1
+1 = 0
+2 = 0
+3 = 0
+s = 0
+z = 0
+3+lto = 0
+s+lto = 0

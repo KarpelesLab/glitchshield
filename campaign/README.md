@@ -125,63 +125,92 @@ Successful attacks / trials, exhaustive unless marked `*`:
 
 | Model | unprotected, `-O3` | protected, `-O3` | unprotected, `-Os` | protected, `-Os` |
 |---|---|---|---|---|
-| a skip 1 | 4 / 45 (8.9%) | 4 / 1380 (0.29%) | 8 / 76 (10.5%) | 5 / 2021 (0.25%) |
-| b skip 2 consecutive | 5 / 44 | 5 / 1379 | 14 / 75 | 6 / 2020 |
-| c instruction bit-flip | 21 / 1216 (1.7%) | 21 / 30544 (0.07%) | 41 / 1904 (2.2%) | 24 / 44704 (0.05%) |
-| d register bit-flip | 406 / 44640 | 40 / 1368960 | 84 / 75392 | 76 / 2004832 |
-| e skip at 2 points | 106 / 946 | 2035 / 950131 | 361 / 2775 | 4567 / 2000000* |
+| a skip 1 | 4 / 45 (8.9%) | **0** / 1915 | 8 / 76 (10.5%) | **0** / 2718 |
+| b skip 2 consecutive | 5 / 44 | 0 / 1914 | 14 / 75 | 0 / 2717 |
+| c instruction bit-flip | 21 / 1216 (1.7%) | **0** / 42096 | 41 / 1904 (2.2%) | **0** / 59344 |
+| d register bit-flip | 406 / 44640 | 0 / 1899680 | 84 / 75392 | 0 / 2696256 |
+| e skip at 2 points | 106 / 946 | 0 / 1830741 | 361 / 2775 | 1 / 2000000* |
 
-Successful single faults (a + c) on `pin_protected` per configuration:
-`0`: 716, `1`: 23, `2`: 27, `3`: 25, `s`: 29, `z`: 40, `3+lto`: 7,
-`s+lto`: 37.
+Successful attacks on `pin_protected` per build configuration:
 
-Roughly half of the single faults on the protected image are detected, and the
-success *rate* drops by one to two orders of magnitude, but the *number*
-of single faults that unlock the device is about the same as without any
-protection: the weak point moved, it did not go away. Where it went:
+| Model | `0` | `1` | `2` | `3` | `s` | `z` | `3+lto` | `s+lto` |
+|---|---|---|---|---|---|---|---|---|
+| a skip 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| b skip 2 consecutive | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| c instruction bit-flip | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| d register bit-flip | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| e skip at 2 points | 11* | 0 | 0 | 0 | 1* | 0* | 0 | 0* |
 
-1. **`ct::eq` trusts its loop.** Nothing checks that the loop ran over
-   the whole input. Skipping the loop's back-edge branch after round 1,
-   2 or 3 (or corrupting the bound, a pointer increment, or the
-   `min(len)` selection) ends the compare before the differing byte;
-   `diff` and `ndiff` stay consistent and a clean `TRUE` comes out. At
-   opt-level 0 the loop goes through out-of-line iterator functions and
-   almost any skip in them has this effect (716 single faults).
-2. **`ct::eq` materialises its result through one branch.** The final
-   `GsBool::from_bool(diff == 0)` compiles to `beqz` + "load FALSE, jump"
-   / "load TRUE". Skipping that jump (or the `ret` just before the TRUE
-   block, depending on layout) falls through into the TRUE load;
-   inverting the `beqz` does the same. The "complement-domain cross-check
-   of the final mapping" is evaluated by the compiler on `diff`/`ndiff`
-   *before* the constant is materialised, so it does not cover it.
-3. **`ct::eq` computes the per-byte difference once.** `d = a[i] ^ b[i]`
-   feeds both domains. One flipped bit turning the `xor` into an `and`
-   (or a load reading the neighbouring byte) corrupts both consistently.
-4. **`gs_if!` on plain values is a single compare** (confirmed on
-   `gsif_only`): the two evaluations of the condition are merged into one
-   `beq`, the "recheck" compares the stored decision with itself, and the
-   decision is materialised with the same "load FALSE, jump / load TRUE"
-   shape. Skipping the one jump, or inverting the one branch, takes the
-   protected branch with every later confirmation agreeing. `gs_if!` only
-   protects the *branch on an already-decided value*; the decision itself
-   must come from a hardened source.
-5. **Corrupted call targets** (bit-flip in a `jalr` offset, or a skipped
-   `auipc` of an `auipc`+`jalr` pair) can land inside `do_unlock` *after*
-   its armed-token check. No check placed before the action can see that;
-   2 of the 21 bit-flips at `-O3` are of this kind.
-6. One flipped bit in the register move that passes the PIN pointer to
-   `ct::eq` makes it compare the reference with itself (`-Os`).
+The gate (a + c) is at 0 for every optimized configuration; `baseline.txt`
+only tolerates the one fault left at opt-level 0.
 
-Everything downstream of the compare (`gs_if!` on the `GsBool`,
-`assert_true`, `FlowSig`, `CallStack`, the armed token) held against
-single faults: when `ct::eq` returns an honest result, no single skip or
-instruction bit-flip gets from there to the unlock, except the wild jumps
-of point 5.
+### How it got there
 
-The two-fault models behave as expected for a single-redundancy design:
-the pairs that need both faults skip the value-domain and the
-complement-domain half of the same check (for instance both accumulator
-updates of the last `ct::eq` round).
+The first campaign found 13 to 18 successful single faults per optimized
+configuration (82 at opt-level 0, 6 and 11 with LTO), about as many as on
+the unprotected image. The root causes, and what was changed:
+
+1. **Decisions were turned into hardened constants by a branch.**
+   `if d { TRUE } else { FALSE }` compiles to `beqz` + "load FALSE, jump"
+   / "load TRUE": skipping the jump (or the `ret` just before the TRUE
+   block) falls into the TRUE load, inverting the `beqz` does the same,
+   and the cross-check had been evaluated before the constant existed.
+   Every producer of a `GsBool` now selects the encoding arithmetically
+   (`FALSE ^ (mask & (TRUE ^ FALSE))`, the mask read back from a volatile
+   selector so that the optimizer cannot rebuild the branch), once per
+   domain, one domain after the other, and cross-checks the two
+   **materialized** words. `TRUE` is never loaded while the result is
+   `FALSE`. `GsBool::not` / `and` / `or` / `xor` / `equals` are bitwise
+   operations on the encodings.
+2. **`ct::eq` computed the difference once for both domains, in one
+   loop.** A corrupted `xor`, a load from the neighbouring byte, a
+   skipped back-edge, a corrupted bound or pointer increment hit both
+   accumulators consistently. There are now two independent loops
+   (forward in the value domain, backward in the complement domain), each
+   with its own reads, index, bound, round counter and length check. The
+   accumulators are tagged words that also count the rounds, so neither a
+   skipped store nor a word loaded from the wrong stack slot reads as
+   "equal".
+3. **A flipped bit in a pointer argument** (the register number of the
+   move that passes the PIN pointer) made `ct::eq` compare the reference
+   with itself. `ct::eq_distinct` treats the same buffer on both sides as
+   an attack; `pin_protected` uses it.
+4. **Corrupted jump targets** (a flipped bit in a `jalr` offset, a skipped
+   `auipc`) landed behind every check, on the instructions that write the
+   unlock command. No check can see that. The command word is now sealed
+   under the decision (`GsBool::seal`, at compile time) and unsealed
+   inside `do_unlock` (`GsBool::unseal`): wherever execution comes from,
+   the word written is only right if the decision in hand is `TRUE`.
+   `pin_protected` therefore writes the unlock register itself instead of
+   calling the shared `unlock()` helper, which hard-codes the command.
+5. `pin_protected` branched with `gs_if!((ok == GsBool::TRUE) ..)`, a
+   plain one-bit comparison; it now passes the `GsBool` itself.
+
+With the new library and the *old* firmware source (plain `ct::eq`,
+`unlock()` with its constant), what remains is exactly points 3 and 4:
+0 to 7 single faults depending on the configuration (5 at opt-level 0),
+all of them corrupted jump targets (including a 32-bit instruction whose
+flipped length bit leaves a 16-bit jump behind) or the aliased pointer. Those two need the application to
+follow the patterns above; the library cannot do it alone.
+
+### What is left
+
+* **Opt-level 0: one single fault** (and one register flip of the same
+  kind). Unoptimized code loads `PIN_LEN` once and passes that register
+  as both lengths, so one flipped bit (`li a3, 4` -> `li a3, 0`) turns
+  the call into a comparison of two empty strings, which are equal.
+  Optimized builds materialize the two lengths separately. Unoptimized
+  builds are not a protected configuration.
+* **Double glitches**: the pairs that still succeed skip the one
+  instruction that brings in the differing byte in *each* of the two
+  passes of the compare (for instance the `or` into the accumulator of
+  the first loop and the load of the second), or, at opt-level 0, two
+  matching instructions of out-of-line helpers. That is the limit of a
+  two-domain design.
+* On `gsif_only` (a `gs_if!` on two plain integers) no single fault on
+  the macro itself succeeds; the ones listed corrupt the plain inputs
+  before the macro, or the jump from the reset vector. `gs_if!` protects
+  the branch, not a decision computed on unprotected values.
 
 ## Is the simulator right?
 
