@@ -21,32 +21,31 @@
 //! * `get()` verifies then decodes. The result is a plain, unprotected
 //!   integer: prefer the hardened comparisons below, which return a
 //!   [`GsBool`], to `get()` followed by `==` / `<`.
-//! * `eq` / `neq` / `lt` / `le` / `gt` / `ge` (and their `*_plain`
-//!   variants) decide twice, the second time on the complemented halves
-//!   (`a < b` is evaluated as `!a > !b`), and cross-check the two
-//!   decisions ([`Reason::SecVal`]): a corrupted operand that would
-//!   change the answer is refused, one that does not is not looked for.
-//!   No comparison instruction decides:
-//!   an equality is the zero test of a difference, an ordering the
-//!   borrow of a subtraction, both turned into masks by arithmetic.
-//! * `range_check` / `in_range` / `in_range_sec` are the canonical
-//!   overflow-safe bounds check, evaluated in both domains.
-//! * Arithmetic and bit operations (with a protected or a plain right-hand
-//!   side, returning a new value or in place through `+=`-style operators)
-//!   compute the result in the value domain from the value halves only
-//!   and in the complement domain from the complement halves only, and
-//!   store the two independent results as the new value/complement pair.
-//!   Nothing is checked: a corrupted operand, or a fault in one of the
-//!   two computations, leaves a pair that is not a value.
-//! * `add` / `sub` / `inc` / `dec` wrap modulo the width; shift counts
-//!   greater than or equal to the width yield 0.
+//! * `eq` / `lt` / `le` / `gt` / `ge` decide twice, the second time on
+//!   the complemented halves (`a < b` is evaluated as `!a > !b`), and
+//!   cross-check the two decisions ([`Reason::SecVal`]): a corrupted
+//!   operand that would change the answer is refused, one that does not
+//!   is not looked for. No comparison instruction decides: an equality
+//!   is the zero test of a difference, an ordering the borrow of a
+//!   subtraction, both turned into masks by arithmetic.
+//! * `in_range` is the canonical overflow-safe bounds check, evaluated
+//!   in both domains.
+//! * `+=`, `-=`, `^=`, `&=`, `|=`, `inc` and `dec` compute the result in
+//!   the value domain from the value halves only and in the complement
+//!   domain from the complement halves only, and store the two
+//!   independent results as the new value/complement pair. Nothing is
+//!   checked: a corrupted operand, or a fault in one of the two
+//!   computations, leaves a pair that is not a value. `+=`, `-=`, `inc`
+//!   and `dec` wrap modulo the width.
+//!
+//! The right-hand side of every one of them is either a plain integer or
+//! a reference to a protected value ([`SecOperand`]): `tries.eq(0)`,
+//! `tries.lt(&MAX_TRIES)`, `offset += 8`, `total += &part`.
 
 use core::fmt;
 use core::ops;
 
-use crate::gsbool::{
-    GsBool, dual_mask, dual_nonzero, dual_select, dual_zero, sel_complement, sel_value,
-};
+use crate::gsbool::{GsBool, dual_mask, dual_select, dual_zero, sel_complement, sel_value};
 use crate::handler::{Reason, glitch_trigger};
 use crate::volatile::{Volatile, barrier, opaque};
 
@@ -69,24 +68,27 @@ type UsizeWide = u64;
 #[cfg(target_pointer_width = "64")]
 type UsizeWide = u128;
 
-/// Hardened, overflow-safe range check on plain `usize` operands: is the
-/// access `[addr, addr + size)` inside the region `[base, base + limit)`?
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Right-hand side of an operation on a protected integer whose value
+/// type is `V`: a plain `V` (an immediate, a bound, a value that was
+/// just read) or a reference to the protected type.
 ///
-/// Shorthand for [`SecUsize::range_check`]; the same function exists for
-/// every width (e.g. [`SecU32::range_check`] for 32-bit guest addresses),
-/// and [`in_range`](SecUsize::in_range) checks a protected address.
+/// Both forms give the operation one operand per domain. For a protected
+/// value these are its two halves; for a plain one, the value and a
+/// complement that is materialized in a volatile slot of its own, so
+/// that the complement-domain computation really runs on complemented
+/// data.
 ///
-/// ```
-/// use glitchshield::range_check;
-///
-/// let (base, limit) = (0x1000, 0x100);
-/// range_check(0x1000, 0x100, base, limit).assert_true();
-/// range_check(0x10ff, 2, base, limit).assert_false();
-/// // `addr + size` would overflow: still a clean FALSE
-/// range_check(usize::MAX, 2, base, limit).assert_false();
-/// ```
-pub fn range_check(addr: usize, size: usize, base: usize, limit: usize) -> GsBool {
-    SecUsize::range_check(addr, size, base, limit)
+/// The trait is sealed: it is implemented for `u32` and `&SecU32`,
+/// `u64` and `&SecU64`, `usize` and `&SecUsize`.
+pub trait SecOperand<V>: sealed::Sealed {
+    /// The operand of the value domain and the one of the complement
+    /// domain.
+    #[doc(hidden)]
+    fn halves(self) -> (V, V);
 }
 
 macro_rules! secure_value {
@@ -96,7 +98,7 @@ macro_rules! secure_value {
         /// `get()` returns a plain integer, which is one bit-flip away
         /// from wrong again: decide with the hardened comparisons
         /// (`eq`, `lt`, `in_range`, ... returning a [`GsBool`]) and compute
-        /// with the protected arithmetic instead of decoding whenever
+        /// in place (`+=`, `inc`, ...) instead of decoding whenever
         /// possible.
         pub struct $name(Volatile<$st>);
 
@@ -234,16 +236,6 @@ macro_rules! secure_value {
                 )
             }
 
-            /// Dual-domain inequality, as [`decide_eq`](Self::decide_eq).
-            #[inline(always)]
-            fn decide_neq(&self, (vb, cb): ($vt, $vt)) -> GsBool {
-                dual_nonzero(
-                    || Self::fold(self.lo() ^ vb),
-                    || Self::fold(self.hi() ^ cb),
-                    Reason::SecVal,
-                )
-            }
-
             /// Dual-domain decision: `value` on the value halves,
             /// `complement` (the equivalent predicate on complemented
             /// operands) on the complement halves, then cross-check. The
@@ -264,29 +256,17 @@ macro_rules! secure_value {
                 )
             }
 
-            /// Hardened equality of two protected values.
-            pub fn eq(&self, other: &Self) -> GsBool {
-                self.decide_eq(Self::sec_operand(other))
-            }
-
-            /// Hardened inequality of two protected values.
-            pub fn neq(&self, other: &Self) -> GsBool {
-                self.decide_neq(Self::sec_operand(other))
-            }
-
-            /// Hardened equality with a plain value.
-            pub fn eq_plain(&self, plain: $vt) -> GsBool {
-                self.decide_eq(Self::plain_operand(plain))
-            }
-
-            /// Hardened inequality with a plain value.
-            pub fn neq_plain(&self, plain: $vt) -> GsBool {
-                self.decide_neq(Self::plain_operand(plain))
-            }
-
-            /// Hardened `self == 0`.
-            pub fn is_zero(&self) -> GsBool {
-                self.eq_plain(0)
+            /// Hardened `self == rhs`.
+            ///
+            /// ```
+            #[doc = concat!("use glitchshield::", stringify!($name), ";")]
+            ///
+            #[doc = concat!("let (a, b) = (", stringify!($name), "::new(3), ", stringify!($name), "::new(7));")]
+            /// a.eq(3).assert_true();
+            /// a.eq(&b).assert_false();
+            /// ```
+            pub fn eq(&self, rhs: impl SecOperand<$vt>) -> GsBool {
+                self.decide_eq(rhs.halves())
             }
 
             /// Dual-domain overflow-safe range check on explicit halves.
@@ -329,78 +309,40 @@ macro_rules! secure_value {
                 )
             }
 
-            /// Hardened, overflow-safe range check on plain operands: is
-            /// the access `[addr, addr + size)` inside the region
+            /// Hardened, overflow-safe range check: is the access
+            /// `[self, self + size)` inside the region
             /// `[base, base + limit)`?
             ///
             /// Evaluates `addr >= base && size <= limit && addr - base <=
             /// limit - size` (never `addr + size`, which can overflow),
             /// once on the operands and once, independently, on their
             /// complements; the two decisions are cross-checked
-            /// ([`Reason::Branch`] on divergence). A zero-sized access is
+            /// ([`Reason::SecVal`] on divergence). A zero-sized access is
             /// in range for `base <= addr <= base + limit`.
             ///
             /// ```
             #[doc = concat!("use glitchshield::", stringify!($name), ";")]
             ///
-            #[doc = concat!("let check = ", stringify!($name), "::range_check;")]
             /// // region: 16 bytes at 100
-            /// check(100, 16, 100, 16).assert_true();
-            /// check(115, 1, 100, 16).assert_true();
-            /// check(116, 0, 100, 16).assert_true();
-            /// check(115, 2, 100, 16).assert_false();
-            /// check(99, 1, 100, 16).assert_false();
-            /// ```
-            pub fn range_check(addr: $vt, size: $vt, base: $vt, limit: $vt) -> GsBool {
-                Self::range_halves(
-                    Self::plain_operand(addr),
-                    Self::plain_operand(size),
-                    Self::plain_operand(base),
-                    Self::plain_operand(limit),
-                    Reason::Branch,
-                )
-            }
-
-            /// [`range_check`](Self::range_check) with `self` as the
-            /// protected address and plain `size`, `base` and `limit`.
-            ///
-            /// ```
-            #[doc = concat!("use glitchshield::", stringify!($name), ";")]
-            ///
-            #[doc = concat!("let addr = ", stringify!($name), "::new(110);")]
+            #[doc = concat!("let addr = ", stringify!($name), "::from(110);")]
             /// addr.in_range(6, 100, 16).assert_true();
             /// addr.in_range(7, 100, 16).assert_false();
-            /// ```
-            pub fn in_range(&self, size: $vt, base: $vt, limit: $vt) -> GsBool {
-                Self::range_halves(
-                    Self::sec_operand(self),
-                    Self::plain_operand(size),
-                    Self::plain_operand(base),
-                    Self::plain_operand(limit),
-                    Reason::SecVal,
-                )
-            }
-
-            /// [`range_check`](Self::range_check) with all four operands
-            /// protected: the complement-domain evaluation only reads
-            /// complement halves.
             ///
-            /// ```
-            #[doc = concat!("use glitchshield::", stringify!($name), ";")]
-            ///
-            #[doc = concat!("static BASE: ", stringify!($name), " = ", stringify!($name), "::new(100);")]
+            /// // any operand can be a protected value
             #[doc = concat!("static LIMIT: ", stringify!($name), " = ", stringify!($name), "::new(16);")]
-            ///
-            #[doc = concat!("let addr = ", stringify!($name), "::from(110);")]
-            #[doc = concat!("let size = ", stringify!($name), "::from(6);")]
-            /// addr.in_range_sec(&size, &BASE, &LIMIT).assert_true();
+            /// addr.in_range(6, 100, &LIMIT).assert_true();
             /// ```
-            pub fn in_range_sec(&self, size: &Self, base: &Self, limit: &Self) -> GsBool {
+            pub fn in_range(
+                &self,
+                size: impl SecOperand<$vt>,
+                base: impl SecOperand<$vt>,
+                limit: impl SecOperand<$vt>,
+            ) -> GsBool {
                 Self::range_halves(
                     Self::sec_operand(self),
-                    Self::sec_operand(size),
-                    Self::sec_operand(base),
-                    Self::sec_operand(limit),
+                    size.halves(),
+                    base.halves(),
+                    limit.halves(),
                     Reason::SecVal,
                 )
             }
@@ -422,50 +364,6 @@ macro_rules! secure_value {
                 (r, cr)
             }
 
-            #[inline(always)]
-            fn shl_halves(&self, n: u8) -> ($vt, $vt) {
-                self.compute(
-                    (0, 0),
-                    |va, _| if n as u32 >= Self::SHIFT { 0 } else { va << n },
-                    // !(v<<n) = (!v<<n) | low_ones(n)
-                    |ca, _| {
-                        if n as u32 >= Self::SHIFT {
-                            <$vt>::MAX
-                        } else {
-                            (ca << n) | (((1 as $vt) << n) - 1)
-                        }
-                    },
-                )
-            }
-
-            #[inline(always)]
-            fn shr_halves(&self, n: u8) -> ($vt, $vt) {
-                self.compute(
-                    (0, 0),
-                    |va, _| if n as u32 >= Self::SHIFT { 0 } else { va >> n },
-                    // !(v>>n) = (!v>>n) | high_ones(n)
-                    |ca, _| {
-                        if n as u32 >= Self::SHIFT {
-                            <$vt>::MAX
-                        } else {
-                            (ca >> n) | !(<$vt>::MAX >> n)
-                        }
-                    },
-                )
-            }
-
-            /// Logical shift left; `n >= width` yields 0.
-            pub fn shl(&self, n: u8) -> Self {
-                let (r, cr) = self.shl_halves(n);
-                Self::from_halves(r, cr)
-            }
-
-            /// Logical shift right; `n >= width` yields 0.
-            pub fn shr(&self, n: u8) -> Self {
-                let (r, cr) = self.shr_halves(n);
-                Self::from_halves(r, cr)
-            }
-
             /// Value half without verification, for a caller that has
             /// just checked the value with a hardened comparison.
             #[allow(dead_code)] // not used at every width
@@ -474,25 +372,13 @@ macro_rules! secure_value {
                 self.lo()
             }
 
-            /// In-place signature step `rotl(self, 5) ^ plain`, as one
+            /// In-place signature step `rotl(self, 5) ^ rhs`, as one
             /// dual-domain computation (`!(rotl(!v, 5) ^ !p)` on the
             /// complements) and one store.
             #[allow(dead_code)] // not used at every width
-            pub(crate) fn fold_in(&mut self, plain: $vt) {
+            pub(crate) fn fold_in(&mut self, rhs: impl SecOperand<$vt>) {
                 let (r, cr) = self.compute(
-                    Self::plain_operand(plain),
-                    |va, p| va.rotate_left(5) ^ p,
-                    |ca, cp| !(ca.rotate_left(5) ^ cp),
-                );
-                self.store_halves(r, cr);
-            }
-
-            /// [`fold_in`](Self::fold_in) with a protected operand: its
-            /// two halves are the operands of the two domains.
-            #[allow(dead_code)] // not used at every width
-            pub(crate) fn fold_in_sec(&mut self, rhs: &Self) {
-                let (r, cr) = self.compute(
-                    Self::sec_operand(rhs),
+                    rhs.halves(),
                     |va, p| va.rotate_left(5) ^ p,
                     |ca, cp| !(ca.rotate_left(5) ^ cp),
                 );
@@ -516,31 +402,20 @@ macro_rules! secure_value {
             }
         }
 
-        impl ops::Shl<u8> for &$name {
-            type Output = $name;
-            fn shl(self, n: u8) -> $name {
-                $name::shl(self, n)
+        impl sealed::Sealed for $vt {}
+        impl sealed::Sealed for &$name {}
+
+        impl SecOperand<$vt> for $vt {
+            #[inline(always)]
+            fn halves(self) -> ($vt, $vt) {
+                $name::plain_operand(self)
             }
         }
 
-        impl ops::Shr<u8> for &$name {
-            type Output = $name;
-            fn shr(self, n: u8) -> $name {
-                $name::shr(self, n)
-            }
-        }
-
-        impl ops::ShlAssign<u8> for $name {
-            fn shl_assign(&mut self, n: u8) {
-                let (r, cr) = self.shl_halves(n);
-                self.store_halves(r, cr);
-            }
-        }
-
-        impl ops::ShrAssign<u8> for $name {
-            fn shr_assign(&mut self, n: u8) {
-                let (r, cr) = self.shr_halves(n);
-                self.store_halves(r, cr);
+        impl SecOperand<$vt> for &$name {
+            #[inline(always)]
+            fn halves(self) -> ($vt, $vt) {
+                $name::sec_operand(self)
             }
         }
 
@@ -579,98 +454,51 @@ macro_rules! secure_value {
         // complement closures only ever see complemented operands:
         //   !(a+b) = !a + !b + 1    !(a-b) = !a - !b - 1
         //   !(a^b) = !(!a ^ !b)     !(a&b) = !a | !b     !(a|b) = !a & !b
-        secure_value!(@binop $name, $vt, Add, add, AddAssign, add_assign, add, add_plain,
+        secure_value!(@assign $name, $vt, AddAssign, add_assign,
             "Wrapping addition",
             |a, b| a.wrapping_add(b), |ca, cb| ca.wrapping_add(cb).wrapping_add(1));
-        secure_value!(@binop $name, $vt, Sub, sub, SubAssign, sub_assign, sub, sub_plain,
+        secure_value!(@assign $name, $vt, SubAssign, sub_assign,
             "Wrapping subtraction",
             |a, b| a.wrapping_sub(b), |ca, cb| ca.wrapping_sub(cb).wrapping_sub(1));
-        secure_value!(@binop $name, $vt, BitXor, bitxor, BitXorAssign, bitxor_assign, xor, xor_plain,
+        secure_value!(@assign $name, $vt, BitXorAssign, bitxor_assign,
             "Bitwise XOR",
             |a, b| a ^ b, |ca, cb| !(ca ^ cb));
-        secure_value!(@binop $name, $vt, BitAnd, bitand, BitAndAssign, bitand_assign, and, and_plain,
+        secure_value!(@assign $name, $vt, BitAndAssign, bitand_assign,
             "Bitwise AND",
             |a, b| a & b, |ca, cb| ca | cb);
-        secure_value!(@binop $name, $vt, BitOr, bitor, BitOrAssign, bitor_assign, or, or_plain,
+        secure_value!(@assign $name, $vt, BitOrAssign, bitor_assign,
             "Bitwise OR",
             |a, b| a | b, |ca, cb| ca & cb);
 
         // `a OP b` in the value domain is `!a REV !b` in the complement
         // domain.
         // (`below(x, y)` is the mask of `x < y`.)
-        secure_value!(@cmp $name, $vt, lt, lt_plain, "<",
+        secure_value!(@cmp $name, $vt, lt, "<",
             |a, b| Self::below(a, b), |ca, cb| Self::below(cb, ca));
-        secure_value!(@cmp $name, $vt, le, le_plain, "<=",
+        secure_value!(@cmp $name, $vt, le, "<=",
             |a, b| !Self::below(b, a), |ca, cb| !Self::below(ca, cb));
-        secure_value!(@cmp $name, $vt, gt, gt_plain, ">",
+        secure_value!(@cmp $name, $vt, gt, ">",
             |a, b| Self::below(b, a), |ca, cb| Self::below(ca, cb));
-        secure_value!(@cmp $name, $vt, ge, ge_plain, ">=",
+        secure_value!(@cmp $name, $vt, ge, ">=",
             |a, b| !Self::below(a, b), |ca, cb| !Self::below(cb, ca));
 
     };
 
-    (@binop $name:ident, $vt:ty, $tr:ident, $tr_fn:ident, $tra:ident, $tra_fn:ident,
-     $m:ident, $m_plain:ident, $what:literal, $value:expr, $complement:expr) => {
-        impl $name {
-            #[doc = concat!($what, " of two protected values.")]
-            pub fn $m(&self, rhs: &Self) -> Self {
-                let (r, cr) = self.compute(Self::sec_operand(rhs), $value, $complement);
-                Self::from_halves(r, cr)
-            }
-
-            #[doc = concat!($what, " with a plain right-hand side (an immediate, a")]
-            /// loop bound...), computed in both domains and cross-checked
-            /// without materializing a protected value for it.
-            ///
-            /// ```
-            #[doc = concat!("use glitchshield::", stringify!($name), ";")]
-            ///
-            #[doc = concat!("let a = ", stringify!($name), "::new(12);")]
-            #[doc = concat!("let r = a.", stringify!($m_plain), "(10);")]
-            #[doc = concat!("r.eq(&a.", stringify!($m), "(&", stringify!($name), "::new(10))).assert_true();")]
-            /// ```
-            pub fn $m_plain(&self, plain: $vt) -> Self {
-                let (r, cr) = self.compute(Self::plain_operand(plain), $value, $complement);
-                Self::from_halves(r, cr)
-            }
-        }
-
-        impl ops::$tr<&$name> for &$name {
-            type Output = $name;
-            fn $tr_fn(self, rhs: &$name) -> $name {
-                $name::$m(self, rhs)
-            }
-        }
-
-        impl ops::$tr<$vt> for &$name {
-            type Output = $name;
-            fn $tr_fn(self, plain: $vt) -> $name {
-                $name::$m_plain(self, plain)
-            }
-        }
-
-        impl ops::$tra<&$name> for $name {
-            /// In place: the two independently computed halves are
-            /// written back to `self`.
-            fn $tra_fn(&mut self, rhs: &$name) {
-                let (r, cr) = self.compute(Self::sec_operand(rhs), $value, $complement);
-                self.store_halves(r, cr);
-            }
-        }
-
-        impl ops::$tra<$vt> for $name {
-            /// In place, with a plain right-hand side.
-            fn $tra_fn(&mut self, plain: $vt) {
-                let (r, cr) = self.compute(Self::plain_operand(plain), $value, $complement);
+    (@assign $name:ident, $vt:ty, $tra:ident, $tra_fn:ident, $what:literal,
+     $value:expr, $complement:expr) => {
+        impl<R: SecOperand<$vt>> ops::$tra<R> for $name {
+            #[doc = concat!($what, ", in place: the two independently computed")]
+            /// halves are written back to `self`.
+            fn $tra_fn(&mut self, rhs: R) {
+                let (r, cr) = self.compute(rhs.halves(), $value, $complement);
                 self.store_halves(r, cr);
             }
         }
     };
 
-    (@cmp $name:ident, $vt:ty, $m:ident, $m_plain:ident, $op:literal,
-     $value:expr, $complement:expr) => {
+    (@cmp $name:ident, $vt:ty, $m:ident, $op:literal, $value:expr, $complement:expr) => {
         impl $name {
-            #[doc = concat!("Hardened `self ", $op, " other` on two protected values.")]
+            #[doc = concat!("Hardened `self ", $op, " rhs`.")]
             ///
             /// Evaluated on the value halves, then independently (reversed
             /// comparison) on the complement halves; the two decisions are
@@ -681,15 +509,10 @@ macro_rules! secure_value {
             ///
             #[doc = concat!("let (a, b) = (", stringify!($name), "::new(3), ", stringify!($name), "::new(7));")]
             #[doc = concat!("assert_eq!(a.", stringify!($m), "(&b), GsBool::from_bool(3 ", $op, " 7));")]
-            #[doc = concat!("assert_eq!(b.", stringify!($m_plain), "(3), GsBool::from_bool(7 ", $op, " 3));")]
+            #[doc = concat!("assert_eq!(b.", stringify!($m), "(3), GsBool::from_bool(7 ", $op, " 3));")]
             /// ```
-            pub fn $m(&self, other: &Self) -> GsBool {
-                self.decide(Self::sec_operand(other), $value, $complement)
-            }
-
-            #[doc = concat!("Hardened `self ", $op, " plain`.")]
-            pub fn $m_plain(&self, plain: $vt) -> GsBool {
-                self.decide(Self::plain_operand(plain), $value, $complement)
+            pub fn $m(&self, rhs: impl SecOperand<$vt>) -> GsBool {
+                self.decide(rhs.halves(), $value, $complement)
             }
         }
     };
@@ -706,12 +529,10 @@ secure_value!(
     /// let mut tries = SecU32::new(0);
     /// tries.inc();
     /// tries += 1; // plain operand, both domains
-    /// tries.neq(&MAX_TRIES).assert_true();
-    /// let left = &MAX_TRIES - &tries;
-    /// left.eq_plain(1).assert_true();
+    /// tries.eq(2).assert_true();
     ///
     /// // hardened ordering instead of `tries.get() < MAX_TRIES.get()`
-    /// gs_if!((tries.lt(&MAX_TRIES).is_true()) {
+    /// gs_if!((tries.lt(&MAX_TRIES)) {
     ///     // one more attempt allowed
     /// } else {
     ///     unreachable!();
@@ -730,8 +551,8 @@ secure_value!(
     ///
     /// let mut total = SecU64::new(u32::MAX as u64);
     /// total += 1;
-    /// total.eq_plain(1 << 32).assert_true();
-    /// total.gt_plain(u32::MAX as u64).assert_true();
+    /// total.eq(1 << 32).assert_true();
+    /// total.gt(u32::MAX as u64).assert_true();
     /// ```
     SecU64,
     u64,
@@ -798,11 +619,8 @@ mod tests {
                         assert_eq!(a.get(), x);
                         assert_eq!(a.clone().get(), x);
                         assert_eq!($name::from(x).get(), x);
-                        a.eq_plain(x).assert_true();
-                        a.eq_plain(x.wrapping_add(1)).assert_false();
-                        a.neq_plain(x).assert_false();
-                        a.neq_plain(!x).assert_true();
-                        assert_eq!(a.is_zero(), b(x == 0));
+                        a.eq(x).assert_true();
+                        a.eq(x.wrapping_add(1)).assert_false();
 
                         let mut s = $name::from(x);
                         s.inc();
@@ -813,50 +631,18 @@ mod tests {
                         s.set(x);
                         assert_eq!(s.get(), x);
 
-                        for n in 0..=(<$vt>::BITS as u8 + 1) {
-                            let l = x.checked_shl(n as u32).unwrap_or(0);
-                            let r = x.checked_shr(n as u32).unwrap_or(0);
-                            assert_eq!((&a << n).get(), l);
-                            assert_eq!((&a >> n).get(), r);
-                            let mut s = a.clone();
-                            s <<= n;
-                            assert_eq!(s.get(), l);
-                            let mut s = a.clone();
-                            s >>= n;
-                            assert_eq!(s.get(), r);
-                        }
-
                         for &y in &SAMPLES {
                             let c = $name::new(y);
                             assert_eq!(a.eq(&c), b(x == y));
-                            assert_eq!(a.neq(&c), b(x != y));
                             assert_eq!(a.lt(&c), b(x < y));
                             assert_eq!(a.le(&c), b(x <= y));
                             assert_eq!(a.gt(&c), b(x > y));
                             assert_eq!(a.ge(&c), b(x >= y));
-                            assert_eq!(a.eq_plain(y), b(x == y));
-                            assert_eq!(a.neq_plain(y), b(x != y));
-                            assert_eq!(a.lt_plain(y), b(x < y));
-                            assert_eq!(a.le_plain(y), b(x <= y));
-                            assert_eq!(a.gt_plain(y), b(x > y));
-                            assert_eq!(a.ge_plain(y), b(x >= y));
-
-                            assert_eq!((&a + &c).get(), x.wrapping_add(y));
-                            assert_eq!((&a - &c).get(), x.wrapping_sub(y));
-                            assert_eq!((&a ^ &c).get(), x ^ y);
-                            assert_eq!((&a & &c).get(), x & y);
-                            assert_eq!((&a | &c).get(), x | y);
-
-                            assert_eq!(a.add_plain(y).get(), x.wrapping_add(y));
-                            assert_eq!(a.sub_plain(y).get(), x.wrapping_sub(y));
-                            assert_eq!(a.xor_plain(y).get(), x ^ y);
-                            assert_eq!(a.and_plain(y).get(), x & y);
-                            assert_eq!(a.or_plain(y).get(), x | y);
-                            assert_eq!((&a + y).get(), x.wrapping_add(y));
-                            assert_eq!((&a - y).get(), x.wrapping_sub(y));
-                            assert_eq!((&a ^ y).get(), x ^ y);
-                            assert_eq!((&a & y).get(), x & y);
-                            assert_eq!((&a | y).get(), x | y);
+                            assert_eq!(a.eq(y), b(x == y));
+                            assert_eq!(a.lt(y), b(x < y));
+                            assert_eq!(a.le(y), b(x <= y));
+                            assert_eq!(a.gt(y), b(x > y));
+                            assert_eq!(a.ge(y), b(x >= y));
 
                             macro_rules! assign {
                                 ($op:tt, $expected:expr) => {
@@ -906,12 +692,11 @@ mod tests {
                                         limit as u128,
                                     ));
                                     assert_eq!(
-                                        $name::range_check(addr, size, base, limit),
+                                        sa.in_range(size, base, limit),
                                         expected,
                                         "{addr} {size} {base} {limit}"
                                     );
-                                    assert_eq!(sa.in_range(size, base, limit), expected);
-                                    assert_eq!(sa.in_range_sec(&ss, &sb, &sl), expected);
+                                    assert_eq!(sa.in_range(&ss, &sb, &sl), expected);
                                 }
                             }
                         }
@@ -958,21 +743,13 @@ mod tests {
                 // domains then disagree. It is not looked for anywhere
                 // else: an operation carries it into its result.
                 corrupt!(corrupted_value_half, flip_lo, |a, _g| a.get());
-                corrupt!(corrupted_complement_half, flip_hi, |a, g| a.add(&g).get());
-                corrupt!(corrupted_rhs, flip_hi, |a, g| g.add(&a).get());
                 corrupt!(corrupted_clone, flip_lo, |a, _g| a.clone().get());
-                corrupt!(corrupted_eq, flip_hi, |a, _g| $name::new(0x5A).eq(&a));
-                corrupt!(corrupted_neq, flip_lo, |a, _g| a.neq(&$name::new(0x5A)));
-                corrupt!(corrupted_eq_plain, flip_lo, |a, _g| a.eq_plain(0x5A));
+                corrupt!(corrupted_eq_rhs, flip_hi, |a, _g| $name::new(0x5A).eq(&a));
+                corrupt!(corrupted_eq, flip_lo, |a, _g| a.eq(0x5A));
                 corrupt!(corrupted_lt, flip_lo, |a, _g| a.lt(&$name::new(0x5B)));
                 corrupt!(corrupted_le_rhs, flip_hi, |a, _g| $name::new(0x5B).le(&a));
-                corrupt!(corrupted_gt_plain, flip_hi, |a, _g| a.gt_plain(0x5A));
+                corrupt!(corrupted_gt, flip_hi, |a, _g| a.gt(0x5A));
                 corrupt!(corrupted_ge, flip_hi, |a, _g| a.ge(&$name::new(0x5B)));
-                corrupt!(corrupted_add_plain, flip_lo, |a, _g| a.add_plain(1).get());
-                corrupt!(corrupted_sub_plain, flip_hi, |a, _g| a.sub_plain(1).get());
-                corrupt!(corrupted_xor_plain, flip_lo, |a, _g| a.xor_plain(1).get());
-                corrupt!(corrupted_and_plain, flip_hi, |a, _g| a.and_plain(1).get());
-                corrupt!(corrupted_or_plain, flip_lo, |a, _g| a.or_plain(2).get());
                 corrupt!(corrupted_add_assign, flip_lo, |a, g| {
                     a += &g;
                     a.get()
@@ -981,13 +758,20 @@ mod tests {
                     g += &a;
                     g.get()
                 });
-                corrupt!(corrupted_sub_assign_plain, flip_hi, |a, _g| {
+                corrupt!(corrupted_sub_assign, flip_hi, |a, _g| {
                     a -= 1;
                     a.get()
                 });
-                corrupt!(corrupted_shl, flip_hi, |a, _g| a.shl(1).get());
-                corrupt!(corrupted_shr_assign, flip_lo, |a, _g| {
-                    a >>= 0;
+                corrupt!(corrupted_xor_assign, flip_lo, |a, _g| {
+                    a ^= 1;
+                    a.get()
+                });
+                corrupt!(corrupted_and_assign, flip_hi, |a, _g| {
+                    a &= 1;
+                    a.get()
+                });
+                corrupt!(corrupted_or_assign, flip_lo, |a, _g| {
+                    a |= 2;
                     a.get()
                 });
                 corrupt!(corrupted_inc, flip_lo, |a, _g| {
@@ -1000,11 +784,11 @@ mod tests {
                 });
                 corrupt!(corrupted_in_range, flip_lo, |a, _g| a.in_range(1, 0, 0x5B));
                 corrupt!(corrupted_in_range_size, flip_hi, |a, _g| $name::new(0)
-                    .in_range_sec(&a, &$name::new(0), &$name::new(0x5A)));
+                    .in_range(&a, 0, 0x5A));
                 corrupt!(corrupted_in_range_base, flip_lo, |a, _g| $name::new(0x5A)
-                    .in_range_sec(&$name::new(0), &a, &$name::new(1)));
+                    .in_range(0, &a, 1));
                 corrupt!(corrupted_in_range_limit, flip_hi, |a, _g| $name::new(0)
-                    .in_range_sec(&$name::new(0x5B), &$name::new(0), &a));
+                    .in_range(0x5B, 0, &a));
 
                 /// A decision that the corruption does not change is
                 /// given, not refused; a result that the corruption
@@ -1014,9 +798,10 @@ mod tests {
                     panic_on_glitch();
                     let mut a = $name::new(0x5A);
                     flip_lo(&mut a);
-                    a.eq_plain(3).assert_false();
-                    a.gt_plain(3).assert_true();
-                    assert_eq!(a.or_plain(1).get(), 0x5B);
+                    a.eq(3).assert_false();
+                    a.gt(3).assert_true();
+                    a |= 1;
+                    assert_eq!(a.get(), 0x5B);
                 }
 
                 #[test]
@@ -1046,7 +831,7 @@ mod tests {
                     // caught by the comparison with the expected value
                     a.0.set($name::new(!0x5A).0.get());
                     a.verify();
-                    a.eq_plain(0x5A).assert_true_with(Reason::SecVal);
+                    a.eq(0x5A).assert_true_with(Reason::SecVal);
                 }
 
                 #[test]
@@ -1064,14 +849,4 @@ mod tests {
     width_tests!(w32, SecU32, u32);
     width_tests!(w64, SecU64, u64);
     width_tests!(wsize, SecUsize, usize);
-
-    #[test]
-    fn usize_range_check() {
-        panic_on_glitch();
-        range_check(8, 8, 0, 16).assert_true();
-        range_check(9, 8, 0, 16).assert_false();
-        range_check(usize::MAX, 1, usize::MAX, 1).assert_true();
-        range_check(usize::MAX, 2, usize::MAX - 1, 2).assert_false();
-        range_check(0, 0, 0, 0).assert_true();
-    }
 }

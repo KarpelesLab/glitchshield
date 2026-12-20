@@ -54,8 +54,8 @@ fn on_glitch(reason: Reason) {
 fn load_tries(tries: &mut SecU32) {
     let (value, complement) = nvm_read_tries();
     tries.set(value);
-    tries.eq_plain(!complement).assert_true();
-    tries.le_plain(MAX_TRIES).assert_true();
+    tries.eq(!complement).assert_true();
+    tries.le(MAX_TRIES).assert_true();
 }
 
 /// Write the counter back (only a value that the device can have) and
@@ -64,11 +64,11 @@ fn load_tries(tries: &mut SecU32) {
 /// a plain copy of the value.
 #[inline(never)]
 fn store_tries(tries: &SecU32) {
-    tries.le_plain(MAX_TRIES).assert_true();
+    tries.le(MAX_TRIES).assert_true();
     nvm_write_tries(tries.get(), !tries.get());
     let (stored, complement) = nvm_read_tries();
-    tries.eq_plain(stored).assert_true();
-    tries.eq_plain(!complement).assert_true();
+    tries.eq(stored).assert_true();
+    tries.eq(!complement).assert_true();
 }
 
 /// The STORED counter must be intact and below `before`.
@@ -83,7 +83,7 @@ fn assert_paid(before: &SecU32) {
 fn verify(tries: &mut SecU32, pin: &SecBytes<PIN_LEN>) {
     let mut flow = FlowSig::new();
     load_tries(tries);
-    tries.eq_plain(0).assert_false(); // no tries left: refuse
+    tries.eq(0).assert_false(); // no tries left: refuse
 
     // pay for the attempt BEFORE comparing: one try less, in memory
     let before = tries.clone();

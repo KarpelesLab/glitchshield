@@ -47,7 +47,7 @@ fn do_unlock() {
 #[inline(never)]
 fn verify(tries: &mut SecU32, pin: &[u8; PIN_LEN]) {
     let mut flow = FlowSig::new();
-    tries.eq_plain(0).assert_false(); // no tries left: refuse
+    tries.eq(0).assert_false(); // no tries left: refuse
     tries.dec(); // pay BEFORE comparing
     flow.step(STEP_DEC);
     let ok = ct::eq(pin, &REFERENCE_PIN);

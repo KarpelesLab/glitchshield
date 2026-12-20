@@ -130,7 +130,7 @@ fn difference(a: &[u8], b: &[u8], i: usize) -> u8 {
 /// materialized without a branch, then cross-checked.
 ///
 /// To compare with a value that the device stores, prefer
-/// [`SecU32::eq_plain`](crate::SecU32::eq_plain) on a protected copy.
+/// [`SecU32::eq`](crate::SecU32::eq) on a protected copy.
 ///
 /// ```
 /// use glitchshield::ct;

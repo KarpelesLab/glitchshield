@@ -100,7 +100,7 @@ pub(crate) fn mask_nonzero(x: u32) -> u32 {
 /// // latch: every check must pass
 /// let mut ok = GsBool::TRUE;
 /// ok &= len.le(&max);
-/// ok &= len.neq_plain(0);
+/// ok &= !len.eq(0);
 ///
 /// let granted = gs_if!((ok.is_true()) { 1 } else { 0 });
 /// assert_eq!(granted, 1);
@@ -500,26 +500,6 @@ pub(crate) fn dual_zero(
     )
 }
 
-/// Hardened "is it non-zero?": [`dual_zero`] with the roles exchanged.
-#[inline(always)]
-pub(crate) fn dual_nonzero(
-    x: impl FnOnce() -> u32,
-    nx: impl FnOnce() -> u32,
-    reason: Reason,
-) -> GsBool {
-    dual_select(
-        || {
-            let yes = mask_nonzero(x());
-            sel_value(yes, !yes)
-        },
-        || {
-            let no = mask_zero(nx());
-            sel_complement(!no, no)
-        },
-        reason,
-    )
-}
-
 /// Hardened decision from a predicate that is already a mask (all-ones
 /// for "true", zero for "false"; an ordering computed as a borrow, for
 /// instance): `value` in the value domain, `complement` the equivalent
@@ -706,7 +686,6 @@ mod tests {
         for x in [0u32, 1, 0x80, 0x100, 0x8000_0000, u32::MAX] {
             let expected = GsBool::from_bool(x == 0);
             assert_eq!(dual_zero(|| x, || x, Reason::Bool), expected);
-            assert_eq!(dual_nonzero(|| x, || x, Reason::Bool), expected.not());
             let m = mask_zero(x);
             assert_eq!(dual_mask(|| m, || m, Reason::Bool), expected);
         }

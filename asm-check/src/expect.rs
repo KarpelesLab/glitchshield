@@ -304,17 +304,6 @@ pub const TABLE: &[Row] = &[
         "",
     ),
     row(
-        "gs_probe_secu32_neq",
-        &[
-            Guards(1),
-            DECISION,
-            BranchFree,
-            NoSelectBranch,
-            NeverConsts(&[TRUE]),
-        ],
-        "as eq",
-    ),
-    row(
         "gs_probe_secu32_eq_plain",
         &[
             Guards(1),
@@ -324,17 +313,6 @@ pub const TABLE: &[Row] = &[
             NeverConsts(&[TRUE]),
         ],
         "",
-    ),
-    row(
-        "gs_probe_secu32_is_zero",
-        &[
-            Guards(1),
-            DECISION,
-            BranchFree,
-            NoSelectBranch,
-            NeverConsts(&[TRUE]),
-        ],
-        "eq_plain(0)",
     ),
     row(
         "gs_probe_secu32_lt",
@@ -372,12 +350,8 @@ pub const TABLE: &[Row] = &[
         ],
         "",
     ),
-    row("gs_probe_secu32_add", &[], ""),
-    row("gs_probe_secu32_sub", &[], "as add"),
-    row("gs_probe_secu32_add_plain", &[], ""),
-    row("gs_probe_secu32_xor_plain", &[], "as add_plain"),
-    row("gs_probe_secu32_shl", &[], ""),
-    row("gs_probe_secu32_shr", &[], "as shl"),
+    row("gs_probe_secu32_add_assign", &[], ""),
+    row("gs_probe_secu32_add_assign_plain", &[], ""),
     row(
         "gs_probe_secu32_in_range",
         &[
@@ -402,21 +376,9 @@ pub const TABLE: &[Row] = &[
         ],
         "",
     ),
-    row(
-        "gs_probe_range_check",
-        &[
-            Guards(1),
-            OrderedCompares(6),
-            DECISION,
-            BranchFree,
-            NoSelectBranch,
-            NeverConsts(&[TRUE]),
-        ],
-        "three ordering comparisons per domain",
-    ),
     // ------------------------------------------------ SecU64
     row("gs_probe_secu64_verify", &[Guards(1)], ""),
-    row("gs_probe_secu64_add", &[], ""),
+    row("gs_probe_secu64_add_assign", &[], ""),
     // ---------------------------------------------------------------- ct
     row(
         "gs_probe_ct_eq",
@@ -672,18 +634,8 @@ pub const UNPROBED: &[(&str, &str)] = &[
     ),
     // macro-generated twins: same `decide` / `compute` body as the probed
     // sibling, with another pair of closures
-    ("secval::neq_plain", "twin of eq_plain"),
-    ("secval::le_plain", "twin of lt_plain"),
     ("secval::gt", "twin of lt"),
-    ("secval::gt_plain", "twin of lt_plain"),
     ("secval::ge", "twin of le"),
-    ("secval::ge_plain", "twin of lt_plain"),
-    ("secval::sub_plain", "twin of add_plain"),
-    ("secval::xor", "twin of add"),
-    ("secval::and", "twin of add"),
-    ("secval::and_plain", "twin of add_plain"),
-    ("secval::or", "twin of add"),
-    ("secval::or_plain", "twin of add_plain"),
     // not a countermeasure with a check: nothing to fold
     ("jitter::with_entropy", "builder"),
     ("jitter::with_max_iter", "builder"),

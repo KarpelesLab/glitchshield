@@ -79,7 +79,7 @@ fn read_back() -> GsBool {
         steps.next();
     }
     steps.verify(KEYSLOT_LEN as u32);
-    SecU32::from(residue as u32).is_zero()
+    SecU32::from(residue as u32).eq(0)
 }
 
 #[unsafe(no_mangle)]

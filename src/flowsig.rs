@@ -54,7 +54,7 @@ const fn fold(sig: u32, id: u32) -> u32 {
 ///
 /// fn check_pin(tries: &mut SecU32, pin: &[u8]) {
 ///     let mut flow = FlowSig::new();
-///     tries.eq_plain(0).assert_false();
+///     tries.eq(0).assert_false();
 ///     tries.dec(); // the attempt is paid for before the compare
 ///     flow.step(PAID);
 ///     let ok = STORED_PIN.eq_bytes(pin);
@@ -153,7 +153,7 @@ impl FlowSig {
     /// [`step`](Self::step) with a protected identifier, read in both
     /// domains (see [`SecState::record`](crate::SecState::record)).
     pub(crate) fn step_sec(&mut self, id: &SecU32) {
-        self.sig.fold_in_sec(id);
+        self.sig.fold_in(id);
     }
 
     /// The signature after `steps`, in order, every decision among them
@@ -188,7 +188,7 @@ impl FlowSig {
     /// flow.verify(BOOT_OK);
     /// ```
     pub fn verify(&self, expected: u32) {
-        assert_bool(self.sig.eq_plain(expected), Reason::FlowSig);
+        assert_bool(self.sig.eq(expected), Reason::FlowSig);
     }
 
     /// Seal `word` under the path `steps`. For compile time, so that

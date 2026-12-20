@@ -12,7 +12,7 @@ use crate::volatile::{Volatile, barrier};
 ///
 /// // Preferred: a hardened condition (`GsBool`), never a plain `bool`.
 /// let tries = SecU32::new(2);
-/// let allowed = gs_if!((tries.eq_plain(3).not()) { true } else { false });
+/// let allowed = gs_if!((tries.eq(3).not()) { true } else { false });
 /// assert!(allowed);
 ///
 /// // Plain `bool` condition.
@@ -263,7 +263,7 @@ impl StepCounter {
     /// Trigger ([`Reason::Step`]) unless exactly `expected` steps were
     /// counted.
     pub fn verify(&self, expected: u32) {
-        assert_bool(self.count.eq_plain(expected), Reason::Step);
+        assert_bool(self.count.eq(expected), Reason::Step);
     }
 }
 
@@ -402,7 +402,7 @@ mod tests {
         let a = SecU32::new(5);
         let b = SecU32::new(5);
         assert_eq!(gs_if!((a.eq(&b)) { 1 } else { 2 }), 1);
-        assert_eq!(gs_if!((a.eq_plain(6)) { 1 } else { 2 }), 2);
+        assert_eq!(gs_if!((a.eq(6)) { 1 } else { 2 }), 2);
         assert_eq!(gs_if!((GsBool::TRUE & !GsBool::FALSE) { 1 } else { 2 }), 1);
         let mut hit = false;
         gs_if!((GsBool::TRUE) { hit = true; });

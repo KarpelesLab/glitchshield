@@ -202,7 +202,7 @@ impl<E: SecEnum> SecState<E> {
     pub fn verify(&self) {
         let mut valid = GsBool::FALSE;
         for v in E::VARIANTS {
-            valid = valid.or(self.code.eq_plain(v.code()));
+            valid = valid.or(self.code.eq(v.code()));
         }
         assert_bool(valid, Reason::State);
     }
@@ -216,14 +216,14 @@ impl<E: SecEnum> SecState<E> {
     /// [`expect`](Self::expect) / [`verify`](Self::verify), which refuse
     /// such a code.
     pub fn is(&self, state: E) -> GsBool {
-        self.code.eq_plain(state.code())
+        self.code.eq(state.code())
     }
 
     /// Hardened "is the machine in one of `states`?".
     pub fn is_any(&self, states: &[E]) -> GsBool {
         let mut found = GsBool::FALSE;
         for s in states {
-            found = found.or(self.code.eq_plain(s.code()));
+            found = found.or(self.code.eq(s.code()));
         }
         found
     }
@@ -261,7 +261,7 @@ impl<E: SecEnum> SecState<E> {
     /// the `match`.
     pub fn get(&self) -> E {
         for &v in E::VARIANTS {
-            crate::gs_if!((self.code.eq_plain(v.code())) {
+            crate::gs_if!((self.code.eq(v.code())) {
                 return v;
             });
         }

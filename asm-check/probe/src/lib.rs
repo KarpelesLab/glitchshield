@@ -20,7 +20,7 @@
 use glitchshield::consts::{ENUM_0, ENUM_1};
 use glitchshield::{
     FlowSig, GsBool, Jitter, Reason, Sealed, SecBytes, SecState, SecU32, SecU64, StepCounter,
-    counted_fold, ct, gs_enum, gs_if, range_check,
+    counted_fold, ct, gs_enum, gs_if,
 };
 
 gs_enum! {
@@ -173,17 +173,17 @@ pub extern "C" fn gs_probe_secu32_eq(a: &SecU32, b: &SecU32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_secu32_eq_plain(a: &SecU32, plain: u32) -> u32 {
-    a.eq_plain(plain).to_raw()
+    a.eq(plain).to_raw()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32_add(out: &mut SecU32, a: &SecU32, b: &SecU32) {
-    *out = a.add(b);
+pub extern "C" fn gs_probe_secu32_add_assign(a: &mut SecU32, b: &SecU32) {
+    *a += b;
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32_add_plain(out: &mut SecU32, a: &SecU32, plain: u32) {
-    *out = a.add_plain(plain);
+pub extern "C" fn gs_probe_secu32_add_assign_plain(a: &mut SecU32, plain: u32) {
+    *a += plain;
 }
 
 #[unsafe(no_mangle)]
@@ -198,27 +198,12 @@ pub extern "C" fn gs_probe_secu32_le(a: &SecU32, b: &SecU32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_secu32_lt_plain(a: &SecU32, plain: u32) -> u32 {
-    a.lt_plain(plain).to_raw()
+    a.lt(plain).to_raw()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_secu32_in_range(addr: &SecU32, size: u32, base: u32, limit: u32) -> u32 {
     addr.in_range(size, base, limit).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_range_check(addr: usize, size: usize, base: usize, limit: usize) -> u32 {
-    range_check(addr, size, base, limit).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32_neq(a: &SecU32, b: &SecU32) -> u32 {
-    a.neq(b).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32_is_zero(a: &SecU32) -> u32 {
-    a.is_zero().to_raw()
 }
 
 #[unsafe(no_mangle)]
@@ -228,32 +213,12 @@ pub extern "C" fn gs_probe_secu32_in_range_sec(
     base: &SecU32,
     limit: &SecU32,
 ) -> u32 {
-    addr.in_range_sec(size, base, limit).to_raw()
+    addr.in_range(size, base, limit).to_raw()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_secu32_dec(v: &mut SecU32) {
     v.dec();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32_sub(out: &mut SecU32, a: &SecU32, b: &SecU32) {
-    *out = a.sub(b);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32_xor_plain(out: &mut SecU32, a: &SecU32, plain: u32) {
-    *out = a.xor_plain(plain);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32_shl(out: &mut SecU32, a: &SecU32, n: u8) {
-    *out = a.shl(n);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu32_shr(out: &mut SecU32, a: &SecU32, n: u8) {
-    *out = a.shr(n);
 }
 
 // ---------------------------------------------------- SecU64
@@ -264,8 +229,8 @@ pub extern "C" fn gs_probe_secu64_verify(v: &SecU64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secu64_add(out: &mut SecU64, a: &SecU64, b: &SecU64) {
-    *out = a.add(b);
+pub extern "C" fn gs_probe_secu64_add_assign(a: &mut SecU64, b: &SecU64) {
+    *a += b;
 }
 
 // -------------------------------------------------------------------- ct

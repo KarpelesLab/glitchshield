@@ -4,14 +4,14 @@
 //! Bounds check in front of a memory write, with the `glitchshield` API:
 //! the address is kept in a `SecUsize`, checked with `in_range`, the
 //! branch is a `gs_if!` on the resulting `GsBool`, and the routine that
-//! writes re-checks with `range_check` at the point of use.
+//! writes re-checks at the point of use.
 //!
 //! Same request format and same attacker goal as `bounds_unprotected`:
 //! a byte written outside the window.
 #![no_std]
 #![no_main]
 
-use glitchshield::{Reason, SecUsize, gs_if, range_check, set_glitch_handler};
+use glitchshield::{Reason, SecUsize, gs_if, set_glitch_handler};
 use glitchshield_campaign_firmware::abi::{ACT_STORED, BUF_BASE, BUF_LEN};
 use glitchshield_campaign_firmware::{
     action, exit, input_byte, poke, report_detected, report_locked,
@@ -28,7 +28,7 @@ fn on_glitch(reason: Reason) {
 /// again here, on the values actually used.
 #[inline(never)]
 fn fill(addr: &SecUsize, len: usize, value: u8) {
-    range_check(addr.get(), len, BASE, LIMIT).assert_true();
+    addr.in_range(len, BASE, LIMIT).assert_true();
     for i in 0..len {
         // SAFETY: the range was checked by the caller and again above.
         unsafe { poke(addr.get() + i, value) }
