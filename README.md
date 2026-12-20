@@ -19,17 +19,49 @@ codes are theirs; see [Acknowledgements](#acknowledgements).
 * `no_std`, no allocation, no dependencies.
 * Every detected fault funnels into one application-defined reaction
   handler.
-* The redundancy is checked, not assumed: an assembly-structure check and
-  a fault-injection campaign on the compiled code run in CI.
+* What it buys and what it costs are both measured in CI, on compiled
+  firmware for RV32 and ARMv6-M.
 
-> **Status: not a guarantee.** The fault-injection campaign in
-> [`campaign/`](https://github.com/KarpelesLab/glitchshield/tree/master/campaign)
-> faults every executed instruction of a protected PIN check built with
-> this crate. Its current results, including the single faults that still
-> succeed, are recorded in `campaign/README.md` and `campaign/baseline.txt`.
-> Read them before relying on this crate, build with optimizations
-> (unoptimized builds are not protected), and review the generated code
-> for your own target.
+## What this can and cannot do
+
+**No software makes a device glitch-proof, and this library does not
+either.** Hardware countermeasures do not reach 100% on their own, and
+code running on a processor that is being faulted reaches less. An
+attacker who can repeat an attempt, land two faults, or corrupt a register
+at the right moment will get through hardened code sooner or later.
+
+What the library does is raise the cost of an attack: a decision that one
+skipped instruction would flip in ordinary code needs a much more precise
+or a multiple fault here, and most imprecise attempts end in the reaction
+handler instead of in a wrong result. That is useful as one layer, next to
+hardware detectors, attempt counters that survive a reset, and a reaction
+that makes each failed attempt expensive. It is not a replacement for
+them.
+
+The design follows from that:
+
+* **Structure over repetition.** Checking the same thing twice only helps
+  against a fault that happens once and by chance. The protections kept
+  here are of a different kind: values whose corruption is an invalid
+  encoding, decisions computed in two domains by different formulas, and
+  sensitive actions that derive what they need from the decision instead
+  of being guarded by a check that can be jumped over.
+* **Measured both ways.** The fault-injection campaign in
+  [`campaign/`](https://github.com/KarpelesLab/glitchshield/tree/master/campaign)
+  faults every executed instruction of small protected firmware images and
+  lists the single faults that still succeed; the same tool measures
+  flash, stack and cycles against the unprotected version. A check that
+  closed nothing measurable, or closed little for a high cost, has been
+  removed.
+* **Small before complete.** The targets are microcontrollers and secure
+  elements with a few kilobytes of RAM. A simpler library that is actually
+  used, and that a reviewer can read, is worth more than a few more closed
+  faults in a simulator.
+
+Before relying on it: read the current results and residual faults in
+`campaign/README.md`, build with optimizations (unoptimized builds are not
+a protected configuration), follow your chip vendor's security guidance,
+and test on your own hardware.
 
 ## Features
 
@@ -105,12 +137,13 @@ re-assert the decision inside the sensitive function.
 * **Hardened booleans.** [`GsBool::TRUE`] and [`GsBool::FALSE`] are 32-bit
   words far apart in Hamming distance, so a few flipped bits give an
   invalid value (detected) rather than the opposite decision.
-* **Redundancy in a complement domain.** Every critical check is done
-  twice, the second time on complemented values, with a compiler barrier
-  in between; computations on secure values are carried out independently
-  on the value and on its complement, then cross-checked.
+* **A complement domain.** A secure value is stored with its complement,
+  and a decision is computed once on the values and once on the
+  complements, by different formulas, without a branch. Corruption is
+  carried forward as an invalid encoding and refused where the value is
+  decoded or acted on.
 * **Volatile state.** Protected state is read and written with volatile
-  accesses so the redundant work is not folded away.
+  accesses so the second domain is not folded away.
 * **One reaction.** Any violated invariant calls [`glitch_trigger`], which
   runs your handler twice and then parks in a containment loop.
 
@@ -147,21 +180,23 @@ only.
 
 ## Evidence
 
+* **`campaign/`** runs compiled firmware (PIN check, retry counter, state
+  machine, bounds check, loop, constant-time select; each unprotected and
+  protected) in RV32IMC and ARMv6-M Thumb simulators. It injects
+  instruction skips, instruction bit-flips, register bit-flips and
+  two-point skips at every step and lists each successful attack with the
+  responsible source line. It also measures code size, stack high-water
+  mark, executed instructions and Cortex-M0 cycles. Both the single-fault
+  counts and the costs are gated against baselines in CI.
 * **`asm-check/`** builds a probe of the whole public API for RV32 and
-  Thumb at several optimization levels and asserts, per function, a
-  minimum number of guard branches to the trigger path, of volatile loads
-  and stores, that the two passes of a check have different shapes, that
-  decisions are materialised without a branch, that the constant-time
-  loops do not branch on loaded data, and that no panic path is linked.
-  It fails when the optimizer folds a redundant check, and when a public
-  function has no probe.
-* **`campaign/`** runs the compiled RV32 firmware of an unprotected and a
-  protected PIN check in a simulator and injects instruction skips,
-  instruction bit-flips, register bit-flips and two-point skips at every
-  step, listing each successful attack with the responsible source line.
+  Thumb at several optimization levels and asserts structure: decisions
+  are materialised without a branch, the two domains are both present,
+  the constant-time loops do not branch on loaded data, and no panic path
+  is linked.
 
-Neither is part of the published crate. Both are structural or simulated
-evidence, not a substitute for testing on your hardware.
+Neither is part of the published crate. Both are simulated or structural
+evidence under a few fault models, with one compiler version; they are
+not a substitute for testing on your hardware.
 
 ## Differences from the C library
 
