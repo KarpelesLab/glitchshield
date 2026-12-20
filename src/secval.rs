@@ -9,26 +9,34 @@
 //! The same API exists at five widths: [`SecU8`], [`SecU16`], [`SecU32`],
 //! [`SecU64`] and [`SecUsize`].
 //!
-//! * `verify()` checks the invariant twice, in two structurally different
-//!   forms (an XOR against all-ones, then an equality through a volatile
-//!   complemented temporary), so one repeated fault cannot pass both.
+//! The two halves are two domains, and every operation works in both:
+//! what is computed from the value half never meets what is computed
+//! from the complement half until the result is used. A corrupted half
+//! therefore does not need to be looked for before each operation: it
+//! makes the two domains disagree where the value is decoded or where
+//! it would change a decision, and that is where it is refused.
+//!
+//! * `verify()` checks the invariant (`value ^ complement == !0`).
 //! * `get()` verifies then decodes. The result is a plain, unprotected
 //!   integer: prefer the hardened comparisons below, which return a
 //!   [`GsBool`], to `get()` followed by `==` / `<`.
 //! * `eq` / `neq` / `lt` / `le` / `gt` / `ge` (and their `*_plain`
-//!   variants) perform the comparison twice, the second time on the
-//!   complemented halves (`a < b` is evaluated as `!a > !b`), and
-//!   cross-check the two decisions. No comparison instruction decides:
+//!   variants) decide twice, the second time on the complemented halves
+//!   (`a < b` is evaluated as `!a > !b`), and cross-check the two
+//!   decisions ([`Reason::SecVal`]): a corrupted operand that would
+//!   change the answer is refused, one that does not is not looked for.
+//!   No comparison instruction decides:
 //!   an equality is the zero test of a difference, an ordering the
 //!   borrow of a subtraction, both turned into masks by arithmetic.
 //! * `range_check` / `in_range` / `in_range_sec` are the canonical
 //!   overflow-safe bounds check, evaluated in both domains.
 //! * Arithmetic and bit operations (with a protected or a plain right-hand
 //!   side, returning a new value or in place through `+=`-style operators)
-//!   verify their operands, compute the result in the value domain from
-//!   the value halves only and in the complement domain from the
-//!   complement halves only, cross-check, and store the two independent
-//!   results as the new value/complement pair.
+//!   compute the result in the value domain from the value halves only
+//!   and in the complement domain from the complement halves only, and
+//!   store the two independent results as the new value/complement pair.
+//!   Nothing is checked: a corrupted operand, or a fault in one of the
+//!   two computations, leaves a pair that is not a value.
 //! * `add` / `sub` / `inc` / `dec` wrap modulo the width; shift counts
 //!   greater than or equal to the width yield 0.
 //! * The `*Dual` types ([`SecU32Dual`], ...) keep two independent copies
@@ -38,7 +46,7 @@ use core::fmt;
 use core::ops;
 
 use crate::gsbool::{
-    GsBool, assert_bool, dual_mask, dual_nonzero, dual_select, dual_zero, sel_complement, sel_value,
+    GsBool, dual_mask, dual_nonzero, dual_select, dual_zero, sel_complement, sel_value,
 };
 use crate::handler::{Reason, glitch_trigger};
 use crate::volatile::{Volatile, barrier, opaque};
@@ -102,8 +110,8 @@ macro_rules! secure_value {
             /// Being `const`, it cannot use volatile storage: the
             /// complement is derived from the single input. That is free
             /// for a compile-time constant; for a value computed at run
-            /// time prefer `From` / [`set`](Self::set), which re-check the
-            /// stored word against a second copy of the argument.
+            /// time prefer `From` / [`set`](Self::set), which take the
+            /// complement from a second copy of the argument.
             #[inline]
             pub const fn new(value: $vt) -> Self {
                 Self(Volatile::new((value as $st) | ((!value as $st) << Self::SHIFT)))
@@ -137,9 +145,7 @@ macro_rules! secure_value {
             /// Build from two independently computed halves, then verify.
             #[inline(always)]
             fn from_halves(r: $vt, cr: $vt) -> Self {
-                let s = Self(Volatile::new(Self::pack(r, cr)));
-                s.verify();
-                s
+                Self(Volatile::new(Self::pack(r, cr)))
             }
 
             /// Overwrite with two independently computed halves, then
@@ -147,26 +153,13 @@ macro_rules! secure_value {
             #[inline(always)]
             fn store_halves(&mut self, r: $vt, cr: $vt) {
                 self.0.set(Self::pack(r, cr));
-                self.verify();
             }
 
-            /// Check the value/complement invariant, twice and in two
-            /// different forms: first `value ^ complement == !0`, then, on
-            /// a fresh read, `!value == complement` with `!value` held in
-            /// its own volatile slot.
+            /// Check the value/complement invariant
+            /// (`value ^ complement == !0`, [`Reason::SecVal`] otherwise).
             pub fn verify(&self) {
                 let raw = self.0.get();
                 if ((raw >> Self::SHIFT) as $vt) ^ (raw as $vt) != <$vt>::MAX {
-                    glitch_trigger(Reason::SecVal);
-                }
-                barrier();
-                let raw = self.0.get();
-                // The complemented value half lives in its own volatile
-                // slot, so this pass is an equality of two loaded words
-                // and cannot be merged with (or compiled like) the first.
-                let nlo = Volatile::new(!(raw as $vt));
-                barrier();
-                if nlo.get() != (raw >> Self::SHIFT) as $vt {
                     glitch_trigger(Reason::SecVal);
                 }
                 barrier();
@@ -176,21 +169,11 @@ macro_rules! secure_value {
             ///
             /// The argument is duplicated in a volatile slot: the value
             /// half is written from the argument, the complement half
-            /// from the copy, and the stored word is then re-checked
-            /// against the copy in both domains.
+            /// from the copy.
             pub fn set(&mut self, value: $vt) {
                 let arg = Volatile::new(value);
                 barrier();
                 self.0.set(Self::pack(value, !arg.get()));
-                self.verify();
-                if self.lo() != arg.get() {
-                    glitch_trigger(Reason::SecVal);
-                }
-                barrier();
-                if (self.hi() ^ arg.get()) != <$vt>::MAX {
-                    glitch_trigger(Reason::SecVal);
-                }
-                barrier();
             }
 
             /// Verify, then decode to a plain (unprotected) integer.
@@ -203,7 +186,6 @@ macro_rules! secure_value {
             /// Verified halves of a protected right-hand side.
             #[inline(always)]
             fn sec_operand(rhs: &Self) -> ($vt, $vt) {
-                rhs.verify();
                 let v = rhs.lo();
                 barrier();
                 (v, rhs.hi())
@@ -243,12 +225,9 @@ macro_rules! secure_value {
 
             /// Dual-domain equality with the halves of a right-hand
             /// side: `value ^ rhs` must be zero in the value domain,
-            /// `complement ^ !rhs` in the complement domain. Each
-            /// difference is computed twice, from fresh volatile reads
-            /// (see `dual_zero`).
+            /// `complement ^ !rhs` in the complement domain.
             #[inline(always)]
             fn decide_eq(&self, (vb, cb): ($vt, $vt)) -> GsBool {
-                self.verify();
                 dual_zero(
                     || Self::fold(self.lo() ^ vb),
                     || Self::fold(self.hi() ^ cb),
@@ -259,7 +238,6 @@ macro_rules! secure_value {
             /// Dual-domain inequality, as [`decide_eq`](Self::decide_eq).
             #[inline(always)]
             fn decide_neq(&self, (vb, cb): ($vt, $vt)) -> GsBool {
-                self.verify();
                 dual_nonzero(
                     || Self::fold(self.lo() ^ vb),
                     || Self::fold(self.hi() ^ cb),
@@ -275,19 +253,13 @@ macro_rules! secure_value {
             fn decide(
                 &self,
                 (vb, cb): ($vt, $vt),
-                value: impl Fn($vt, $vt) -> u32,
-                complement: impl Fn($vt, $vt) -> u32,
+                value: impl FnOnce($vt, $vt) -> u32,
+                complement: impl FnOnce($vt, $vt) -> u32,
             ) -> GsBool {
-                self.verify();
-                // (`inline(always)`: the closures are called twice, and
-                // when optimizing for size each would otherwise become
-                // a function of its own, with its operands in memory.)
                 dual_mask(
-                    #[inline(always)]
                     || value(self.lo(), vb),
                     // fresh volatile read, complement half; runs once the
                     // value-domain result is stored
-                    #[inline(always)]
                     || complement(self.hi(), cb),
                     Reason::SecVal,
                 )
@@ -445,14 +417,9 @@ macro_rules! secure_value {
                 value: impl FnOnce($vt, $vt) -> $vt,
                 complement: impl FnOnce($vt, $vt) -> $vt,
             ) -> ($vt, $vt) {
-                self.verify();
                 let r = value(self.lo(), vb);
                 barrier();
                 let cr = complement(self.hi(), cb);
-                if (r ^ cr) != <$vt>::MAX {
-                    glitch_trigger(Reason::SecVal);
-                }
-                barrier();
                 (r, cr)
             }
 
@@ -510,7 +477,7 @@ macro_rules! secure_value {
 
             /// In-place signature step `rotl(self, 5) ^ plain`, as one
             /// dual-domain computation (`!(rotl(!v, 5) ^ !p)` on the
-            /// complements) and one verified store.
+            /// complements) and one store.
             #[allow(dead_code)] // not used at every width
             pub(crate) fn fold_in(&mut self, plain: $vt) {
                 let (r, cr) = self.compute(
@@ -567,9 +534,9 @@ macro_rules! secure_value {
         }
 
         impl From<$vt> for $name {
-            /// Run-time constructor: like [`new`](Self::new), then the
-            /// stored word is re-checked against a second copy of `value`
-            /// (see [`set`](Self::set)).
+            /// Run-time constructor: like [`new`](Self::new), with the
+            /// complement taken from a second copy of `value` (see
+            /// [`set`](Self::set)).
             fn from(value: $vt) -> Self {
                 let mut s = Self::new(value);
                 s.set(value);
@@ -578,25 +545,14 @@ macro_rules! secure_value {
         }
 
         impl Clone for $name {
-            /// Verifies the source, copies the value half and the
-            /// complement half independently (no re-encoding from a
-            /// single decoded value), then verifies the copy and
-            /// compares it with the source, half by half.
+            /// Copies the value half and the complement half
+            /// independently (no re-encoding from a single decoded
+            /// value): a corrupted source gives a corrupted copy.
             fn clone(&self) -> Self {
-                self.verify();
                 let lo = self.lo();
                 barrier();
                 let hi = self.hi();
-                let s = Self::from_halves(lo, hi);
-                if s.lo() != self.lo() {
-                    glitch_trigger(Reason::SecVal);
-                }
-                barrier();
-                if (s.hi() ^ self.lo()) != <$vt>::MAX {
-                    glitch_trigger(Reason::SecVal);
-                }
-                barrier();
-                s
+                Self::from_halves(lo, hi)
             }
         }
 
@@ -648,9 +604,10 @@ macro_rules! secure_value {
         /// same bit flipped in the value half and in the complement half
         /// keeps `value ‖ !value` valid. Here the second copy holds the
         /// complemented value (so its two halves are swapped with respect
-        /// to the first copy) and the copies are cross-compared at every
-        /// store and read: a successful attack needs four matching flips
-        /// in two different words.
+        /// to the first copy). The copies are cross-compared when the
+        /// value is decoded (`get`, `to_sec`, `verify`), and each of them
+        /// takes part in every comparison: a successful attack needs four
+        /// matching flips in two different words.
         ///
         /// ```
         #[doc = concat!("use glitchshield::", stringify!($dual), ";")]
@@ -678,30 +635,22 @@ macro_rules! secure_value {
                 }
             }
 
-            /// Check both copies and cross-compare them (twice, in two
-            /// different forms).
+            /// Check both copies and cross-compare them.
             pub fn verify(&self) {
                 self.a.verify();
                 self.b.verify();
-                if self.a.lo() != self.b.hi() {
-                    glitch_trigger(Reason::SecVal);
-                }
-                barrier();
                 if (self.a.lo() ^ self.b.lo()) != <$vt>::MAX {
                     glitch_trigger(Reason::SecVal);
                 }
                 barrier();
             }
 
-            /// Overwrite both copies, cross-compare them and re-check
-            /// them against the argument.
+            /// Overwrite both copies.
             pub fn set(&mut self, value: $vt) {
                 let arg = Volatile::new(value);
                 self.a.set(arg.get());
                 barrier();
                 self.b.set(!arg.get());
-                self.verify();
-                assert_bool(self.eq_plain(value), Reason::SecVal);
             }
 
             /// Overwrite with a protected value, copying its halves
@@ -712,8 +661,6 @@ macro_rules! secure_value {
                 barrier();
                 let (v, c) = $name::sec_operand(value);
                 self.b.store_halves(c, v);
-                self.verify();
-                assert_bool(self.a.eq(value), Reason::SecVal);
             }
 
             /// Verify and cross-compare, then decode to a plain
@@ -721,7 +668,7 @@ macro_rules! secure_value {
             #[must_use]
             pub fn get(&self) -> $vt {
                 self.verify();
-                self.a.get()
+                self.a.lo()
             }
 
             /// Verify and cross-compare, then return a single protected
@@ -732,34 +679,33 @@ macro_rules! secure_value {
                 self.a.clone()
             }
 
-            /// Hardened equality with a plain value: both copies must
-            /// agree with it.
+            /// Hardened equality with a plain value, decided on each
+            /// copy. The two decisions are combined bitwise: if the
+            /// copies disagree the result is neither TRUE nor FALSE, and
+            /// is refused where it is used.
             pub fn eq_plain(&self, plain: $vt) -> GsBool {
-                self.verify();
                 let p = Volatile::new(plain);
                 let r1 = self.a.eq_plain(p.get());
                 barrier();
                 let r2 = self.b.eq_plain(!p.get());
-                assert_bool(r1.equals(r2), Reason::SecVal);
-                r1.and(r2)
+                // TRUE & TRUE, FALSE & FALSE, or no encoding at all
+                GsBool::from_raw(r1.to_raw() & r2.to_raw())
             }
 
-            /// Hardened equality with a protected value.
+            /// Hardened equality with a protected value, as
+            /// [`eq_plain`](Self::eq_plain).
             pub fn eq(&self, other: &$name) -> GsBool {
-                self.verify();
                 let r1 = self.a.eq(other);
                 barrier();
                 let (v, c) = $name::sec_operand(other);
                 let r2 = self.b.decide_eq((c, v));
-                assert_bool(r1.equals(r2), Reason::SecVal);
-                r1.and(r2)
+                GsBool::from_raw(r1.to_raw() & r2.to_raw())
             }
         }
 
         impl From<$vt> for $dual {
             /// Run-time constructor: [`new`](Self::new) followed by
-            /// [`set`](Self::set), so the copies are re-checked against
-            /// the argument.
+            /// [`set`](Self::set).
             fn from(value: $vt) -> Self {
                 let mut s = Self::new(value);
                 s.set(value);
@@ -768,15 +714,12 @@ macro_rules! secure_value {
         }
 
         impl Clone for $dual {
-            /// Verifies the source and copies each copy independently.
+            /// Copies each copy independently, as stored.
             fn clone(&self) -> Self {
-                self.verify();
-                let s = Self {
+                Self {
                     a: self.a.clone(),
                     b: self.b.clone(),
-                };
-                s.verify();
-                s
+                }
             }
         }
 
@@ -830,7 +773,7 @@ macro_rules! secure_value {
 
         impl ops::$tra<&$name> for $name {
             /// In place: the two independently computed halves are
-            /// written back to `self`, which is then verified.
+            /// written back to `self`.
             fn $tra_fn(&mut self, rhs: &$name) {
                 let (r, cr) = self.compute(Self::sec_operand(rhs), $value, $complement);
                 self.store_halves(r, cr);
@@ -1176,38 +1119,76 @@ mod tests {
                     };
                 }
 
+                // A corrupted pair is refused where it is decoded (`get`)
+                // and wherever it would change a decision: the two
+                // domains then disagree. It is not looked for anywhere
+                // else: an operation carries it into its result.
                 corrupt!(corrupted_value_half, flip_lo, |a, _g| a.get());
-                corrupt!(corrupted_complement_half, flip_hi, |a, g| a.add(&g));
-                corrupt!(corrupted_rhs, flip_hi, |a, g| g.add(&a));
-                corrupt!(corrupted_clone, flip_lo, |a, _g| a.clone());
-                corrupt!(corrupted_eq, flip_hi, |a, g| g.eq(&a));
-                corrupt!(corrupted_neq, flip_lo, |a, g| a.neq(&g));
+                corrupt!(corrupted_complement_half, flip_hi, |a, g| a.add(&g).get());
+                corrupt!(corrupted_rhs, flip_hi, |a, g| g.add(&a).get());
+                corrupt!(corrupted_clone, flip_lo, |a, _g| a.clone().get());
+                corrupt!(corrupted_eq, flip_hi, |a, _g| $name::new(0x5A).eq(&a));
+                corrupt!(corrupted_neq, flip_lo, |a, _g| a.neq(&$name::new(0x5A)));
                 corrupt!(corrupted_eq_plain, flip_lo, |a, _g| a.eq_plain(0x5A));
-                corrupt!(corrupted_lt, flip_lo, |a, g| a.lt(&g));
-                corrupt!(corrupted_le_rhs, flip_hi, |a, g| g.le(&a));
-                corrupt!(corrupted_gt_plain, flip_hi, |a, _g| a.gt_plain(1));
-                corrupt!(corrupted_ge, flip_hi, |a, g| a.ge(&g));
-                corrupt!(corrupted_add_plain, flip_lo, |a, _g| a.add_plain(1));
-                corrupt!(corrupted_sub_plain, flip_hi, |a, _g| a.sub_plain(1));
-                corrupt!(corrupted_xor_plain, flip_lo, |a, _g| a.xor_plain(1));
-                corrupt!(corrupted_and_plain, flip_hi, |a, _g| a.and_plain(1));
-                corrupt!(corrupted_or_plain, flip_lo, |a, _g| a.or_plain(1));
-                corrupt!(corrupted_add_assign, flip_lo, |a, g| a += &g);
-                corrupt!(corrupted_add_assign_rhs, flip_lo, |a, g| g += &a);
-                corrupt!(corrupted_sub_assign_plain, flip_hi, |a, _g| a -= 1);
-                corrupt!(corrupted_shl, flip_hi, |a, _g| a.shl(1));
-                corrupt!(corrupted_shr_assign, flip_lo, |a, _g| a >>= 1);
-                corrupt!(corrupted_inc, flip_lo, |a, _g| a.inc());
-                corrupt!(corrupted_dec, flip_hi, |a, _g| a.dec());
-                corrupt!(corrupted_in_range, flip_lo, |a, _g| a.in_range(1, 0, 0x7F));
-                corrupt!(corrupted_in_range_size, flip_hi, |a, g| g
-                    .in_range_sec(&a, &g, &g));
-                corrupt!(corrupted_in_range_base, flip_lo, |a, g| g
-                    .in_range_sec(&g, &a, &g));
-                corrupt!(corrupted_in_range_limit, flip_hi, |a, g| g
-                    .in_range_sec(&g, &g, &a));
-                corrupt!(corrupted_dual_set_from, flip_lo, |a, _g| $dual::new(0)
-                    .set_from(&a));
+                corrupt!(corrupted_lt, flip_lo, |a, _g| a.lt(&$name::new(0x5B)));
+                corrupt!(corrupted_le_rhs, flip_hi, |a, _g| $name::new(0x5B).le(&a));
+                corrupt!(corrupted_gt_plain, flip_hi, |a, _g| a.gt_plain(0x5A));
+                corrupt!(corrupted_ge, flip_hi, |a, _g| a.ge(&$name::new(0x5B)));
+                corrupt!(corrupted_add_plain, flip_lo, |a, _g| a.add_plain(1).get());
+                corrupt!(corrupted_sub_plain, flip_hi, |a, _g| a.sub_plain(1).get());
+                corrupt!(corrupted_xor_plain, flip_lo, |a, _g| a.xor_plain(1).get());
+                corrupt!(corrupted_and_plain, flip_hi, |a, _g| a.and_plain(1).get());
+                corrupt!(corrupted_or_plain, flip_lo, |a, _g| a.or_plain(2).get());
+                corrupt!(corrupted_add_assign, flip_lo, |a, g| {
+                    a += &g;
+                    a.get()
+                });
+                corrupt!(corrupted_add_assign_rhs, flip_lo, |a, g| {
+                    g += &a;
+                    g.get()
+                });
+                corrupt!(corrupted_sub_assign_plain, flip_hi, |a, _g| {
+                    a -= 1;
+                    a.get()
+                });
+                corrupt!(corrupted_shl, flip_hi, |a, _g| a.shl(1).get());
+                corrupt!(corrupted_shr_assign, flip_lo, |a, _g| {
+                    a >>= 0;
+                    a.get()
+                });
+                corrupt!(corrupted_inc, flip_lo, |a, _g| {
+                    a.inc();
+                    a.get()
+                });
+                corrupt!(corrupted_dec, flip_hi, |a, _g| {
+                    a.dec();
+                    a.get()
+                });
+                corrupt!(corrupted_in_range, flip_lo, |a, _g| a.in_range(1, 0, 0x5B));
+                corrupt!(corrupted_in_range_size, flip_hi, |a, _g| $name::new(0)
+                    .in_range_sec(&a, &$name::new(0), &$name::new(0x5A)));
+                corrupt!(corrupted_in_range_base, flip_lo, |a, _g| $name::new(0x5A)
+                    .in_range_sec(&$name::new(0), &a, &$name::new(1)));
+                corrupt!(corrupted_in_range_limit, flip_hi, |a, _g| $name::new(0)
+                    .in_range_sec(&$name::new(0x5B), &$name::new(0), &a));
+                corrupt!(corrupted_dual_set_from, flip_lo, |a, _g| {
+                    let mut d = $dual::new(0);
+                    d.set_from(&a);
+                    d.get()
+                });
+
+                /// A decision that the corruption does not change is
+                /// given, not refused; a result that the corruption
+                /// cannot reach is correct.
+                #[test]
+                fn corruption_that_changes_nothing() {
+                    panic_on_glitch();
+                    let mut a = $name::new(0x5A);
+                    flip_lo(&mut a);
+                    a.eq_plain(3).assert_false();
+                    a.gt_plain(3).assert_true();
+                    assert_eq!(a.or_plain(1).get(), 0x5B);
+                }
                 corrupt!(corrupted_dual_eq, flip_hi, |a, _g| $dual::new(0x5A).eq(&a));
 
                 #[test]
@@ -1265,12 +1246,21 @@ mod tests {
                 corrupt_dual!(dual_coherent_flip_a, a, flip_coherent, |d| d.get());
                 corrupt_dual!(dual_coherent_flip_b, b, flip_coherent, |d| d.get());
                 corrupt_dual!(dual_flip_a_verify, a, flip_lo, |d| d.verify());
-                corrupt_dual!(dual_flip_b_eq_plain, b, flip_coherent, |d| d
-                    .eq_plain(0x5A));
-                corrupt_dual!(dual_flip_a_eq, a, flip_coherent, |d| d
-                    .eq(&$name::new(0x5A)));
+                /// The two copies decide differently: no encoding.
+                #[test]
+                fn dual_copies_disagree() {
+                    panic_on_glitch();
+                    let mut d = $dual::new(0x5A);
+                    flip_coherent(&mut d.b);
+                    let r = d.eq_plain(0x5A);
+                    assert!(r != GsBool::TRUE && r != GsBool::FALSE);
+                    let mut d = $dual::new(0x5A);
+                    flip_coherent(&mut d.a);
+                    let r = d.eq(&$name::new(0x5A));
+                    assert!(r != GsBool::TRUE && r != GsBool::FALSE);
+                }
                 corrupt_dual!(dual_flip_b_to_sec, b, flip_hi, |d| d.to_sec());
-                corrupt_dual!(dual_flip_a_clone, a, flip_coherent, |d| d.clone());
+                corrupt_dual!(dual_flip_a_clone, a, flip_coherent, |d| d.clone().get());
             }
         };
     }

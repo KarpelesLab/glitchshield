@@ -37,8 +37,8 @@ pub(crate) fn mask_zero(x: u32) -> u32 {
 
 /// All-ones if `x` is not zero, zero otherwise: the top bit of `x | -x`,
 /// spread over the word. Deliberately another formula than
-/// [`mask_zero`]: where both are used on the same question, they are two
-/// estimates that one fault does not move together.
+/// [`mask_zero`]: the two domains of a decision do not ask their question
+/// with the same instructions.
 // LEVEL: standard
 #[inline(always)]
 pub(crate) fn mask_nonzero(x: u32) -> u32 {
@@ -56,9 +56,15 @@ pub(crate) fn mask_nonzero(x: u32) -> u32 {
 /// corrupted value must be representable so that it can be caught.
 ///
 /// The logical operations ([`not`](Self::not), [`and`](Self::and),
-/// [`or`](Self::or), also available as `!a`, `a & b`, `a | b`) validate
-/// their operands first and call the glitch handler with [`Reason::Bool`]
-/// on [`UNKNOWN`](Self::UNKNOWN) or any corrupted value.
+/// [`or`](Self::or), also available as `!a`, `a & b`, `a | b`) are
+/// bitwise constructions on the encodings, computed in two domains. They
+/// do not look for an invalid operand ([`UNKNOWN`](Self::UNKNOWN), a
+/// corrupted word): they carry it into their result, which is then no
+/// encoding either, unless the other operand decides alone (`FALSE & x`,
+/// `TRUE | x`). It is refused where the result is used: by the gates and
+/// exits below, and by [`verify`](Self::verify). [`xor`](Self::xor) and
+/// [`equals`](Self::equals), which only see the difference of their
+/// operands, validate them ([`Reason::Bool`]).
 ///
 /// # Acting on a `GsBool`
 ///
@@ -71,7 +77,8 @@ pub(crate) fn mask_nonzero(x: u32) -> u32 {
 ///   [`assert_false`](Self::assert_false) (or the `*_with` variants to
 ///   choose the reason code), which only return on the expected value;
 /// * branch with `gs_if!((flag) { .. } else { .. })`: the macro
-///   evaluates the condition twice and re-verifies the branch taken;
+///   evaluates the condition twice and checks the second evaluation in
+///   the arm that was taken;
 /// * release what the protected action needs with
 ///   [`unseal`](Self::unseal), inside the function that acts: unlike a
 ///   check, this still holds when a corrupted jump lands behind the
@@ -137,8 +144,8 @@ impl GsBool {
     /// `and`/`xor`, without a branch.
     ///
     /// **For a `bool` computed at run time use `GsBool::from(b)`**
-    /// (or `b.into()`): same result, with the mask kept in a volatile
-    /// slot, which the optimizer must honour. `gs_if!` does so for a
+    /// (or `b.into()`): same result, with the mask behind a value barrier
+    /// that the optimizer must honour. `gs_if!` does so for a
     /// `bool` condition.
     ///
     /// ```
@@ -167,32 +174,11 @@ impl GsBool {
         self.0
     }
 
-    /// Dual-checked validation: `self` must be `TRUE` or `FALSE`, else the
-    /// handler is called with [`Reason::Bool`].
-    ///
-    /// The two passes are structurally different, so that one fault
-    /// repeated at the same point of each does not pass both:
-    ///
-    /// 1. value domain: the word is compared with the two encodings;
-    /// 2. complement domain: the complemented word is *re-encoded*
-    ///    without a branch (the complement of `TRUE` if it reads as true,
-    ///    of `FALSE` in every other case) into a volatile slot, and must
-    ///    be equal to that: an equality of two loaded words, with no
-    ///    encoding in the comparison itself.
+    /// Validation: `self` must be `TRUE` or `FALSE`, else the handler is
+    /// called with [`Reason::Bool`].
     pub fn verify(self) {
         let c = Volatile::new(self.0);
         if c.get() != TRUE && c.get() != FALSE {
-            glitch_trigger(Reason::Bool);
-        }
-        barrier();
-        // The complement lives in its own volatile slot so the second
-        // pass keeps its own (inverted) immediates.
-        let nc = Volatile::new(!c.get());
-        barrier();
-        // re-encoded from an arithmetic mask (see `mask_zero`): no branch
-        let canon = Volatile::new(!FALSE ^ (mask_zero(nc.get() ^ !TRUE) & DELTA));
-        barrier();
-        if nc.get() != canon.get() {
             glitch_trigger(Reason::Bool);
         }
         barrier();
@@ -202,7 +188,6 @@ impl GsBool {
     #[allow(clippy::should_implement_trait)] // `ops::Not` is implemented too
     pub fn not(self) -> Self {
         let c = Volatile::new(self.0);
-        self.verify();
         // No decision at all: XOR with the difference of the two
         // encodings swaps them (and keeps an invalid word invalid).
         let r = Volatile::new(c.get() ^ DELTA);
@@ -218,8 +203,6 @@ impl GsBool {
     pub fn and(self, other: Self) -> Self {
         let ca = Volatile::new(self.0);
         let cb = Volatile::new(other.0);
-        self.verify();
-        other.verify();
         // Bitwise on the encodings, no decision: where the encodings
         // agree the bit is kept, where only TRUE has the bit it takes
         // `a & b`, where only FALSE has it it takes `a | b`.
@@ -239,8 +222,6 @@ impl GsBool {
     pub fn or(self, other: Self) -> Self {
         let ca = Volatile::new(self.0);
         let cb = Volatile::new(other.0);
-        self.verify();
-        other.verify();
         // Same construction as `and`, with the roles of the encodings
         // swapped.
         let (a, b) = (ca.get(), cb.get());
@@ -258,6 +239,8 @@ impl GsBool {
     pub fn xor(self, other: Self) -> Self {
         let ca = Volatile::new(self.0);
         let cb = Volatile::new(other.0);
+        // Computed from the difference of the operands only: two equal
+        // words that are no encoding would be "equal". Refused here.
         self.verify();
         other.verify();
         // `a ^ b` is 0 for equal operands and DELTA for different ones:
@@ -276,8 +259,7 @@ impl GsBool {
     /// Hardened equality of two hardened booleans: `TRUE` when both are
     /// `TRUE` or both are `FALSE`. Unlike `==`, both operands are
     /// validated ([`Reason::Bool`] on [`UNKNOWN`](Self::UNKNOWN) or a
-    /// corrupted value) and the decision is cross-checked in the
-    /// complement domain.
+    /// corrupted value) and the decision is computed in both domains.
     ///
     /// ```
     /// use glitchshield::GsBool;
@@ -288,6 +270,8 @@ impl GsBool {
     pub fn equals(self, other: Self) -> Self {
         let ca = Volatile::new(self.0);
         let cb = Volatile::new(other.0);
+        // Computed from the difference of the operands only: two equal
+        // words that are no encoding would be "equal". Refused here.
         self.verify();
         other.verify();
         let r = Volatile::new(TRUE ^ (ca.get() ^ cb.get()));
@@ -365,7 +349,7 @@ impl GsBool {
     /// the action:
     ///
     /// ```
-    /// use glitchshield::{GsBool, ct};
+    /// use glitchshield::{GsBool, SecBytes};
     ///
     /// const UNLOCK_COMMAND: u32 = 0x3CA5_96C3;
     /// const SEALED_UNLOCK: u32 = GsBool::seal(UNLOCK_COMMAND);
@@ -378,9 +362,9 @@ impl GsBool {
     ///     write_lock_register(ok.unseal(SEALED_UNLOCK));
     /// }
     ///
-    /// static REFERENCE: [u8; 4] = *b"1234";
+    /// static REFERENCE: SecBytes<4> = SecBytes::new(*b"1234");
     /// let entered = *b"1234";
-    /// let ok = ct::eq_distinct(&entered, &REFERENCE);
+    /// let ok = REFERENCE.eq_bytes(&entered);
     /// do_unlock(ok);
     /// assert_eq!(ok.unseal(SEALED_UNLOCK), UNLOCK_COMMAND);
     /// ```
@@ -434,8 +418,8 @@ impl GsBool {
     ///
     /// The returned `bool` is an ordinary one-bit-away-from-wrong value
     /// again: never test it with a bare `if`. Use it as the condition of
-    /// [`gs_if!`](crate::gs_if) (which evaluates it twice and re-verifies
-    /// the branch), or skip the decoding altogether with
+    /// [`gs_if!`](crate::gs_if) (which evaluates it twice), or skip the
+    /// decoding altogether with
     /// [`assert_true`](Self::assert_true).
     #[must_use]
     pub fn is_true(self) -> bool {
@@ -462,17 +446,8 @@ pub(crate) fn assert_not_bool(b: GsBool, reason: Reason) {
     assert_encoding(b, FALSE, reason);
 }
 
-/// Dual-checked "`b` must hold `expected`", in two structurally
-/// different passes (as `SecU32::verify` does):
-///
-/// 1. value domain: the word is compared with the encoding (a loaded
-///    word against a constant);
-/// 2. complement domain: a fresh read is XORed with the *complement* of
-///    the encoding into a volatile slot, which must then read all-ones
-///    (the constant is consumed by the XOR, the test is on its result).
-///
-/// The slot is what keeps the second pass in that form: without it the
-/// compiler rewrites `(x ^ !E) == !0` into `x == E`, the first pass again.
+/// "`b` must hold `expected`": one comparison of the stored word with
+/// the encoding. An invalid word is not `expected` either.
 #[inline(always)]
 fn assert_encoding(b: GsBool, expected: u32, reason: Reason) {
     let c = Volatile::new(b.0);
@@ -480,21 +455,13 @@ fn assert_encoding(b: GsBool, expected: u32, reason: Reason) {
         glitch_trigger(reason);
     }
     barrier();
-    let x = Volatile::new(c.get() ^ !expected);
-    barrier();
-    if x.get() != u32::MAX {
-        glitch_trigger(reason);
-    }
-    barrier();
 }
 
-/// Run-time encoding of a plain `bool`: [`GsBool::from_bool`] with the
-/// mask in a volatile slot instead of behind a `black_box`.
+/// Run-time encoding of a plain `bool`, without a branch: the mask goes
+/// through a value barrier ([`opaque`]) instead of a `black_box`.
 #[inline(always)]
 pub(crate) fn encode_bool(b: bool) -> u32 {
-    let sel = Volatile::new(0u32.wrapping_sub(b as u32) ^ SEL_T);
-    barrier();
-    FALSE ^ ((sel.get() ^ SEL_T) & DELTA)
+    FALSE ^ (opaque(0u32.wrapping_sub(b as u32)) & DELTA)
 }
 
 /// Complement of the run-time encoding of a plain `bool`, in a different
@@ -502,19 +469,8 @@ pub(crate) fn encode_bool(b: bool) -> u32 {
 /// selects from `!TRUE`.
 #[inline(always)]
 pub(crate) fn encode_bool_complement(b: bool) -> u32 {
-    let sel = Volatile::new((b as u32).wrapping_sub(1) ^ SEL_F);
-    barrier();
-    !TRUE ^ ((sel.get() ^ SEL_F) & DELTA)
+    !TRUE ^ (opaque((b as u32).wrapping_sub(1)) & DELTA)
 }
-
-/// Masks of the selectors of a plain `bool` ([`encode_bool`]): the
-/// selector is stored XORed with its mask, so that neither `0` nor `!0`
-/// (what a load from the wrong place most likely returns) selects a valid
-/// encoding. Each mask has some of the bits of `DELTA` set and some clear.
-const SEL_T: u32 = 0x5AC3_3CA5;
-const SEL_F: u32 = 0xA53C_C35A;
-const _: () = assert!(SEL_T & DELTA != 0 && !SEL_T & DELTA != 0);
-const _: () = assert!(SEL_F & DELTA != 0 && !SEL_F & DELTA != 0);
 
 // ------------------------------------------------------------ selectors
 //
@@ -570,12 +526,13 @@ pub(crate) fn sel_complement(yes: u32, no: u32) -> u32 {
 /// * The value-domain word is computed and stored before `complement` is
 ///   even called, so the two computations are not interleaved: one
 ///   corrupted instruction cannot touch both.
-/// * The cross-checks run on the two **materialized** words, after they
-///   exist: they must be exact complements (checked in two different
-///   forms) and the complement-domain word must be a valid encoding.
+/// * The cross-check runs on the two **materialized** words, after they
+///   exist: they must be exact complements. Their validity is not
+///   checked here: a word that is no encoding is refused where the
+///   `GsBool` is used.
 /// * The returned word is recombined from both (`r & !nr`), so if the
-///   checks themselves are skipped, two results that disagree give an
-///   invalid `GsBool`, not the result of one of them.
+///   check itself is skipped, two results that disagree give an invalid
+///   `GsBool`, not the result of one of them.
 #[inline(always)]
 pub(crate) fn dual_select(
     value: impl FnOnce() -> u32,
@@ -588,54 +545,44 @@ pub(crate) fn dual_select(
     finish_with(&r, &nr, reason)
 }
 
-/// Hardened "is it zero?", asked in both domains: `x` yields the word of
+/// Hardened "is it zero?", asked in both domains: `x` is the word of
 /// the value domain, `nx` the one of the complement domain, and both are
 /// zero when the answer is "true" (a difference, an accumulator XORed
-/// with its expected value).
-///
-/// Each closure is called **twice**, and each call must read its
-/// operands again: the first call feeds one estimate, the second one the
-/// other.
+/// with its expected value). The two domains use different formulas.
 #[inline(always)]
-pub(crate) fn dual_zero(x: impl Fn() -> u32, nx: impl Fn() -> u32, reason: Reason) -> GsBool {
+pub(crate) fn dual_zero(
+    x: impl FnOnce() -> u32,
+    nx: impl FnOnce() -> u32,
+    reason: Reason,
+) -> GsBool {
     dual_select(
         || {
             let no = mask_nonzero(x());
-            // LEVEL: max. The second estimate, from a second read and by
-            // the other formula: one skipped instruction in a mask
-            // computation gives an invalid selector instead of the
-            // opposite mask, so that one skip in each domain (model e) no
-            // longer agrees on TRUE. Without it: `sel_value(!no, no)`.
-            // About 5 instructions per domain.
-            let yes = mask_zero(x());
-            sel_value(yes, no)
+            sel_value(!no, no)
         },
         || {
             let yes = mask_zero(nx());
-            // LEVEL: max, as above.
-            let no = mask_nonzero(nx());
-            sel_complement(yes, no)
+            sel_complement(yes, !yes)
         },
         reason,
     )
 }
 
-/// Hardened "is it non-zero?": [`dual_zero`] with the roles of the two
-/// estimates exchanged.
+/// Hardened "is it non-zero?": [`dual_zero`] with the roles exchanged.
 #[inline(always)]
-pub(crate) fn dual_nonzero(x: impl Fn() -> u32, nx: impl Fn() -> u32, reason: Reason) -> GsBool {
+pub(crate) fn dual_nonzero(
+    x: impl FnOnce() -> u32,
+    nx: impl FnOnce() -> u32,
+    reason: Reason,
+) -> GsBool {
     dual_select(
         || {
             let yes = mask_nonzero(x());
-            // LEVEL: max, see `dual_zero`.
-            let no = mask_zero(x());
-            sel_value(yes, no)
+            sel_value(yes, !yes)
         },
         || {
             let no = mask_zero(nx());
-            // LEVEL: max, see `dual_zero`.
-            let yes = mask_nonzero(nx());
-            sel_complement(yes, no)
+            sel_complement(!no, no)
         },
         reason,
     )
@@ -645,34 +592,25 @@ pub(crate) fn dual_nonzero(x: impl Fn() -> u32, nx: impl Fn() -> u32, reason: Re
 /// for "true", zero for "false"; an ordering computed as a borrow, for
 /// instance): `value` in the value domain, `complement` the equivalent
 /// predicate on the complemented operands.
-///
-/// Each closure is called **twice** and must read its operands again: the
-/// "no" estimate is the complement of the second evaluation.
 #[inline(always)]
 pub(crate) fn dual_mask(
-    value: impl Fn() -> u32,
-    complement: impl Fn() -> u32,
+    value: impl FnOnce() -> u32,
+    complement: impl FnOnce() -> u32,
     reason: Reason,
 ) -> GsBool {
     dual_select(
         || {
             let yes = value();
-            // LEVEL: max. Second evaluation, see `dual_zero`. Without
-            // it: `sel_value(yes, !yes)`.
-            let no = !value();
-            sel_value(yes, no)
+            sel_value(yes, !yes)
         },
         || {
-            let no = !complement();
-            // LEVEL: max, as above.
             let yes = complement();
-            sel_complement(yes, no)
+            sel_complement(yes, !yes)
         },
         reason,
     )
 }
 
-/// [`finish_with`] for the logical operators ([`Reason::Bool`]).
 #[inline(always)]
 fn finish(r: &Volatile<u32>, nr: &Volatile<u32>) -> GsBool {
     finish_with(r, nr, Reason::Bool)
@@ -680,27 +618,16 @@ fn finish(r: &Volatile<u32>, nr: &Volatile<u32>) -> GsBool {
 
 /// Last step of every producer of a `GsBool`: `r` holds the result
 /// computed in the value domain, `nr` its complement computed in the
-/// complement domain. Both are checked *as stored*.
+/// complement domain. They are compared *as stored*, and the result is
+/// recombined from both.
 #[inline(always)]
 fn finish_with(r: &Volatile<u32>, nr: &Volatile<u32>, reason: Reason) -> GsBool {
     barrier();
-    if r.get() != !nr.get() {
-        glitch_trigger(reason);
-    }
-    barrier();
-    // validity, in the complement domain (keeps `TRUE` out of the
-    // registers while the result is `FALSE`)
-    if nr.get() != !TRUE && nr.get() != !FALSE {
-        glitch_trigger(reason);
-    }
-    barrier();
     let res = r.get();
-    // Same property as the first check in a different form
-    // (`x + !x == !0`), so the two do not compile to the same
-    // instruction sequence.
-    if res.wrapping_add(nr.get()).wrapping_add(1) != 0 {
+    if res != !nr.get() {
         glitch_trigger(reason);
     }
+    barrier();
     GsBool(res & !nr.get())
 }
 
@@ -713,8 +640,9 @@ impl Default for GsBool {
 
 impl From<bool> for GsBool {
     /// Run-time counterpart of [`GsBool::from_bool`]: the same branch-free
-    /// encoding, with the selection mask read back from a volatile slot
-    /// (not `const`, and not dependent on `black_box`).
+    /// encoding, with the selection mask behind a value barrier (an
+    /// empty assembly block; not `const`, and not dependent on
+    /// `black_box`).
     fn from(b: bool) -> Self {
         Self(encode_bool(b))
     }
@@ -908,10 +836,10 @@ mod tests {
 
     /// Both domains with an invalid selector: still no decision.
     #[test]
-    #[should_panic(expected = "glitch: Ct")]
     fn selector_corrupted() {
         panic_on_glitch();
-        let _ = dual_select(|| 0, || u32::MAX, Reason::Ct);
+        let r = dual_select(|| 0, || u32::MAX, Reason::Ct);
+        assert!(r != T && r != F);
     }
 
     #[test]
@@ -966,10 +894,17 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "glitch: Bool")]
     fn and_unknown() {
         panic_on_glitch();
-        let _ = T & GsBool::UNKNOWN;
+        let u = GsBool::UNKNOWN;
+        // Not refused by the operation: carried into the result, which
+        // is no encoding...
+        for r in [T & u, u & T, F | u, u | F, !u] {
+            assert!(r != T && r != F);
+        }
+        // ...unless the other operand decides alone.
+        assert_eq!(F & u, F);
+        assert_eq!(u | T, T);
     }
 
     #[test]
@@ -1002,11 +937,12 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "glitch: Bool")]
+    #[should_panic(expected = "glitch: Branch")]
     fn latch_unknown() {
         panic_on_glitch();
         let mut latch = GsBool::default();
         latch &= T;
+        latch.assert_true();
     }
 
     #[test]

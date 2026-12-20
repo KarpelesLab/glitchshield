@@ -7,7 +7,6 @@ use crate::consts::{INCOH_ARM, INCOH_CALL};
 use crate::gsbool::assert_bool;
 use crate::handler::{Reason, glitch_trigger};
 use crate::secval::SecU32;
-use crate::volatile::{Volatile, barrier};
 
 /// Protected function-ID stack of depth `N` (16 by default, like
 /// upstream's `GS_CALLSTACK_DEPTH`).
@@ -58,20 +57,6 @@ pub struct CallStack<const N: usize = 16> {
     armed: SecU32,
 }
 
-/// Dual bound check on a depth index freshly read from a secure value.
-fn check_depth(t: u32, limit: u32) {
-    let tc = Volatile::new(t);
-    if tc.get() >= limit {
-        glitch_trigger(Reason::CallStack);
-    }
-    barrier();
-    if tc.get() < limit {
-        barrier();
-    } else {
-        glitch_trigger(Reason::CallStack);
-    }
-}
-
 impl<const N: usize> CallStack<N> {
     /// An empty stack, nothing armed, no completed call.
     pub const fn new() -> Self {
@@ -83,10 +68,9 @@ impl<const N: usize> CallStack<N> {
         }
     }
 
-    /// Bounds-checked slot access: dual check, then Rust's own bounds
-    /// check as a third line that also triggers instead of panicking.
+    /// Bounds-checked slot access: out of bounds (a full stack on push,
+    /// an empty one on pop) triggers instead of panicking.
     fn slot(&mut self, index: u32) -> &mut SecU32 {
-        check_depth(index, N as u32);
         match self.stack.get_mut(index as usize) {
             Some(slot) => slot,
             None => glitch_trigger(Reason::CallStack),

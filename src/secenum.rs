@@ -180,9 +180,6 @@ impl<E: SecEnum> SecState<E> {
     /// Not `const` (it goes through the [`SecEnum`] trait): in a `static`
     /// or `const`, use the `into_state()` function that
     /// [`gs_enum!`](crate::gs_enum) generates on the enum.
-    ///
-    /// The stored word is re-checked against a second copy of the code
-    /// (see [`SecU32::set`]).
     pub fn new(initial: E) -> Self {
         Self {
             code: SecU32::from(initial.code()),
@@ -211,14 +208,19 @@ impl<E: SecEnum> SecState<E> {
     }
 
     /// Hardened "is the machine in `state`?".
+    ///
+    /// A stored code that is none of the states is not `state` either:
+    /// the answer is then FALSE, here and in [`is_any`](Self::is_any) and
+    /// [`eq`](Self::eq). Where "not in `state`" grants something, ask
+    /// for the state that grants it instead, or use
+    /// [`expect`](Self::expect) / [`verify`](Self::verify), which refuse
+    /// such a code.
     pub fn is(&self, state: E) -> GsBool {
-        self.verify();
         self.code.eq_plain(state.code())
     }
 
     /// Hardened "is the machine in one of `states`?".
     pub fn is_any(&self, states: &[E]) -> GsBool {
-        self.verify();
         let mut found = GsBool::FALSE;
         for s in states {
             found = found.or(self.code.eq_plain(s.code()));
@@ -228,8 +230,6 @@ impl<E: SecEnum> SecState<E> {
 
     /// Hardened equality of two state machines' states.
     pub fn eq(&self, other: &Self) -> GsBool {
-        self.verify();
-        other.verify();
         self.code.eq(&other.code)
     }
 
@@ -264,7 +264,6 @@ impl<E: SecEnum> SecState<E> {
     /// Move to `state` unconditionally.
     pub fn set(&mut self, state: E) {
         self.code.set(state.code());
-        assert_bool(self.code.eq_plain(state.code()), Reason::SecVal);
     }
 
     /// Guarded transition: the machine must be in `from`
@@ -428,26 +427,29 @@ mod tests {
         foreign().get();
     }
 
+    /// A code that is no state is none of the states: `is` and `eq`
+    /// answer FALSE without looking for it. `verify`, `expect` and `get`
+    /// are what refuses it.
     #[test]
-    #[should_panic(expected = "glitch: State")]
-    fn invalid_code_is() {
+    fn invalid_code_is_no_state() {
         panic_on_glitch();
-        // must not answer "not locked"
-        let _ = foreign().is(Lock::Locked);
+        assert_eq!(foreign().is(Lock::Locked), GsBool::FALSE);
+        assert_eq!(
+            foreign().is_any(&[Lock::Locked, Lock::Unlocked]),
+            GsBool::FALSE
+        );
+        assert_eq!(SecState::new(Lock::Locked).eq(&foreign()), GsBool::FALSE);
+        assert_eq!(
+            foreign().try_transition(Lock::Locked, Lock::Unlocked),
+            GsBool::FALSE
+        );
     }
 
     #[test]
     #[should_panic(expected = "glitch: State")]
-    fn invalid_code_try_transition() {
+    fn invalid_code_expect() {
         panic_on_glitch();
-        let _ = foreign().try_transition(Lock::Locked, Lock::Unlocked);
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: State")]
-    fn invalid_code_eq() {
-        panic_on_glitch();
-        let _ = SecState::new(Lock::Locked).eq(&foreign());
+        foreign().expect(Lock::Locked);
     }
 
     /// One bit away from a state, coherently in both halves: well-formed,

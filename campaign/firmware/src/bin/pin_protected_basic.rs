@@ -17,7 +17,7 @@
 //! * the shared `unlock()` helper, which hard-codes the command word.
 //!
 //! It does NOT use the two patterns that `pin_protected` adds
-//! (`ct::eq_distinct`, and the command sealed under the decision with
+//! (the reference in a `SecBytes`, and the command sealed under the decision with
 //! `GsBool::seal` / `unseal`). The difference between the two images is
 //! what those patterns buy; this one is "the library alone".
 #![no_std]

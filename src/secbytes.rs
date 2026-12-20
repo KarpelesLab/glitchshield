@@ -3,25 +3,16 @@
 
 use core::fmt;
 
-use crate::gsbool::{GsBool, dual_zero};
+use crate::ct::compare;
+use crate::gsbool::{GsBool, mask_nonzero};
 use crate::handler::{Reason, glitch_trigger};
 use crate::volatile::{Volatile, barrier, read_u8};
 
-/// Start value of the forward accumulators. Neither `0` nor `!0`, low
+/// Start value of the accumulator of `verify`. Neither `0` nor `!0`, low
 /// byte clear for the accumulated differences.
 const ACC: u32 = 0x5A3C_9600;
 /// One round, above the difference byte.
 const ROUND: u32 = 0x100;
-/// Start value of the backward accumulator of the comparison. Not the
-/// complement of [`ACC`], and no simple function of it: the constants of
-/// the two passes are then materialized separately, and one corrupted
-/// immediate cannot move the "equal" value of both.
-const NACC: u32 = 0x93C6_A5FF;
-/// Start value of the backward accumulator of `verify`.
-const SUM: u32 = 0xA5C3_69F0;
-/// What one intact byte pair adds to it, on top of the pair's own
-/// constant difference.
-const PAIR: u32 = 0x0001_0000;
 /// The check copy of a byte is `byte + TWEAK` (wrapping). Odd, so that
 /// the relation is not symmetric: see the type documentation.
 const TWEAK: u8 = 0x5B;
@@ -89,9 +80,9 @@ const fn check_of(byte: u8) -> u8 {
 /// of the type.
 ///
 /// A candidate that already sits in a plain buffer is compared with
-/// [`eq_bytes`](Self::eq_bytes), which makes the protected copy itself.
-/// Prefer [`from_fn`](Self::from_fn) at the place where the bytes enter
-/// the device: a plain buffer is unprotected for as long as it lives.
+/// [`eq_bytes`](Self::eq_bytes). Prefer [`from_fn`](Self::from_fn) at the
+/// place where the bytes enter the device: a plain buffer is unprotected
+/// for as long as it lives.
 pub struct SecBytes<const N: usize> {
     /// The bytes.
     value: [u8; N],
@@ -158,19 +149,14 @@ impl<const N: usize> SecBytes<N> {
         N
     }
 
-    /// Check that every byte still has its check copy, twice and in two
-    /// different forms ([`Reason::SecVal`] otherwise). For data at rest:
+    /// Check that every byte still has its check copy
+    /// ([`Reason::SecVal`] otherwise). For data at rest:
     /// [`eq`](Self::eq) does not need it.
     ///
-    /// 1. forward: the differences `(value[i] + 0x5B) ^ check[i]` are
-    ///    ORed into a tagged accumulator that also counts the rounds;
-    /// 2. backward, on bytes that are read again: `check[i] - value[i]`
-    ///    (as a byte), which is `0x5B` for an intact pair, is summed
-    ///    with a per-round constant.
-    ///
-    /// Each accumulator is compared with the value that `N` intact
-    /// rounds give: a skipped round, a loop cut short and a word loaded
-    /// from the wrong place all fail.
+    /// The differences `(value[i] + 0x5B) ^ check[i]` are ORed into a
+    /// tagged accumulator that also counts the rounds, and the result is
+    /// compared with what `N` intact rounds give: a skipped round, a loop
+    /// cut short and a word loaded from the wrong place all fail.
     pub fn verify(&self) {
         let mut acc = Volatile::new(ACC);
         for (v, c) in self.value.iter().zip(self.check.iter()) {
@@ -178,72 +164,50 @@ impl<const N: usize> SecBytes<N> {
             acc.set((acc.get() | d as u32).wrapping_add(ROUND));
         }
         barrier();
-        if acc.get() != Self::EQUAL {
-            glitch_trigger(Reason::SecVal);
-        }
-        barrier();
-        let mut sum = Volatile::new(SUM);
-        for (v, c) in self.value.iter().zip(self.check.iter()).rev() {
-            let pair = read_u8(c).wrapping_sub(read_u8(v)) as u32;
-            sum.set(sum.get().wrapping_sub(pair).wrapping_sub(PAIR));
-        }
-        barrier();
-        if sum.get() != SUM.wrapping_sub((N as u32).wrapping_mul(PAIR + TWEAK as u32)) {
+        if acc.get() != ACC.wrapping_add((N as u32).wrapping_mul(ROUND)) {
             glitch_trigger(Reason::SecVal);
         }
         barrier();
     }
-
-    /// What the forward accumulator holds after `N` rounds without a
-    /// difference.
-    const EQUAL: u32 = ACC.wrapping_add((N as u32).wrapping_mul(ROUND));
-    /// Same for the backward accumulator of [`eq`](Self::eq).
-    const NEQUAL: u32 = NACC.wrapping_sub((N as u32).wrapping_mul(ROUND));
 
     /// Hardened, constant-time equality with another protected byte
     /// string, which must be a **different object** (a candidate against
     /// its reference): comparing a `SecBytes` with itself is what a
     /// corrupted pointer argument produces, and calls the handler
-    /// ([`Reason::Ct`]), as [`ct::eq_distinct`](crate::ct::eq_distinct)
-    /// does.
+    /// ([`Reason::Ct`]).
     ///
     /// Two independent loops, as in [`ct::eq`](crate::ct::eq): forward
-    /// over the **value** copies (`diff |= a[i] ^ b[i]`), then backward
-    /// over the **check** copies (`ndiff &= !(ca[i] ^ cb[i])`). Each
-    /// accumulator counts its rounds in the same word as the differences
-    /// it collects, each is materialized without a branch, and the two
-    /// materialized words are cross-checked ([`Reason::Ct`]). The second
-    /// pass reads different memory from the first: this is what catches a
-    /// reference pointer that designates something else (see the type
+    /// over the **value** copies, then backward over the **check**
+    /// copies. Each accumulator counts its rounds in the same word as the
+    /// differences it collects and must reach the value that `N` rounds
+    /// give (`N` is a constant of the code here, not an argument); each
+    /// is materialized without a branch, and the two materialized words
+    /// are cross-checked ([`Reason::Ct`]). The second pass reads
+    /// different memory from the first: this is what catches a reference
+    /// pointer that designates something else (see the type
     /// documentation).
     pub fn eq(&self, other: &Self) -> GsBool {
-        // LEVEL: standard (single faults: reference pointer, pointer
-        // argument, candidate store)
         if core::ptr::eq(self, other) && N != 0 {
             glitch_trigger(Reason::Ct);
         }
-        let mut diff = Volatile::new(ACC);
-        for (a, b) in self.value.iter().zip(other.value.iter()) {
-            let d = read_u8(a) ^ read_u8(b);
-            diff.set((diff.get() | d as u32).wrapping_add(ROUND));
-        }
-        barrier();
-        let mut ndiff = Volatile::new(NACC);
-        for (ca, cb) in self.check.iter().zip(other.check.iter()).rev() {
-            let nd = !(read_u8(ca) ^ read_u8(cb));
-            ndiff.set((ndiff.get() & (nd as u32 | !0xFF)).wrapping_sub(ROUND));
-        }
-        barrier();
-        dual_zero(
-            || diff.get() ^ Self::EQUAL,
-            || ndiff.get() ^ Self::NEQUAL,
-            Reason::Ct,
+        let pair = |x: Option<&u8>, y: Option<&u8>| match (x, y) {
+            (Some(x), Some(y)) => read_u8(x) ^ read_u8(y),
+            _ => 0xFF,
+        };
+        compare(
+            N,
+            N,
+            0,
+            |i| pair(self.value.get(i), other.value.get(i)),
+            |j| pair(self.check.get(j), other.check.get(j)),
         )
     }
 
-    /// [`eq`](Self::eq) with a candidate held in a plain buffer, which
-    /// must not be the storage of `self`: a protected copy of `candidate`
-    /// is made first (each byte read twice).
+    /// [`eq`](Self::eq) with a candidate held in a plain buffer: the
+    /// first pass compares it with the value copy, the second pass (its
+    /// bytes read again) with the check copy. A candidate that is not
+    /// `N` bytes long is different, whatever it holds: an empty or
+    /// truncated slice never compares equal.
     ///
     /// ```
     /// use glitchshield::SecBytes;
@@ -252,10 +216,23 @@ impl<const N: usize> SecBytes<N> {
     ///
     /// STORED_PIN.eq_bytes(b"1234").assert_true();
     /// STORED_PIN.eq_bytes(b"0000").assert_false();
+    /// STORED_PIN.eq_bytes(b"").assert_false();
     /// ```
-    pub fn eq_bytes(&self, candidate: &[u8; N]) -> GsBool {
-        let copy = Self::from(candidate);
-        self.eq(&copy)
+    pub fn eq_bytes(&self, candidate: &[u8]) -> GsBool {
+        let mismatch = mask_nonzero((candidate.len() ^ N) as u32) as u8;
+        compare(
+            N,
+            N,
+            mismatch,
+            |i| match (self.value.get(i), candidate.get(i)) {
+                (Some(x), Some(y)) => read_u8(x) ^ read_u8(y),
+                _ => 0xFF,
+            },
+            |j| match (self.check.get(j), candidate.get(j)) {
+                (Some(c), Some(y)) => read_u8(c) ^ check_of(read_u8(y)),
+                _ => 0xFF,
+            },
+        )
     }
 
     /// Flip bits of one stored byte (fault simulation in this crate's
@@ -336,25 +313,6 @@ mod tests {
         });
         assert_eq!(reads, [2; 4]);
         assert_eq!(s.eq_bytes(&[0, 1, 2, 3]), GsBool::TRUE);
-    }
-
-    /// The second pass of `verify` alone (the first one skipped) rejects
-    /// a single corrupted byte, and all-zero or all-ones memory.
-    #[test]
-    fn verify_second_pass_alone() {
-        fn second_pass(value: &[u8], check: &[u8]) -> bool {
-            let mut sum = SUM;
-            for (v, c) in value.iter().zip(check) {
-                sum = sum
-                    .wrapping_sub(c.wrapping_sub(*v) as u32)
-                    .wrapping_sub(PAIR);
-            }
-            sum == SUM.wrapping_sub(value.len() as u32 * (PAIR + TWEAK as u32))
-        }
-        assert!(second_pass(&[1, 2, 3], &[0x5C, 0x5D, 0x5E]));
-        assert!(!second_pass(&[1, 2, 3], &[0x5C, 0x5D, 0x5D]));
-        assert!(!second_pass(&[0; 4], &[0; 4]));
-        assert!(!second_pass(&[0xFF; 4], &[0xFF; 4]));
     }
 
     #[test]

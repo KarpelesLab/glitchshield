@@ -35,21 +35,22 @@ use crate::volatile::{Volatile, barrier};
 /// 2. The condition is evaluated a **second time**, inside a closure that
 ///    went through an optimizer black box, and the *complement* of its
 ///    hardened encoding is stored in a second volatile slot.
-/// 3. The two slots must be exact complements ([`Reason::Branch`]), and
-///    each must hold a valid encoding, checked in its own domain
-///    ([`Reason::Bool`] for a `GsBool` condition such as
-///    [`GsBool::UNKNOWN`], [`Reason::Branch`] for a `bool` one).
-/// 4. The branch is taken on the first slot, and each path re-verifies the
-///    decision twice more (on the complemented slot, then on both), with
-///    barriers.
+/// 3. The branch is taken on the first slot. The arm that was taken
+///    then requires the second slot to hold the complement of its own
+///    encoding ([`Reason::Branch`]); the `else` arm, which is also where
+///    anything that is not `TRUE` arrives, requires the first slot to
+///    hold `FALSE` as well. A condition that is no encoding
+///    ([`GsBool::UNKNOWN`], a corrupted word) therefore ends there.
 ///
 /// A `GsBool` condition is never converted to a `bool`: the only plain
 /// comparisons are the ones against the hardened encodings above.
 ///
 /// # What it protects, and what it does not
 ///
-/// * **Protected:** a skipped or inverted conditional branch, a corrupted
-///   decision value, an invalid/undecided `GsBool`.
+/// * **Covered:** a skipped or inverted conditional branch, a corrupted
+///   decision value, an invalid/undecided `GsBool`. A jump that lands
+///   *inside* an arm, behind its check, is not: make the action need the
+///   decision ([`GsBool::unseal`], [`Permit`](crate::Permit)).
 /// * **`GsBool` condition:** the decision is as strong as whatever
 ///   produced the value ([`SecU32::eq`](crate::SecU32::eq),
 ///   [`ct::eq`](crate::ct::eq), ... are dual-domain themselves). This is
@@ -74,9 +75,9 @@ macro_rules! gs_if {
     (($cond:expr) $then:block else $else:block) => {{
         let __gs_c = $crate::__private::branch_decide($cond);
         let mut __gs_nc = $crate::__private::branch_slot();
-        $crate::__private::branch_recheck(&__gs_c, &mut __gs_nc, || $cond);
+        $crate::__private::branch_recheck(&mut __gs_nc, || $cond);
         if $crate::__private::branch_taken(&__gs_c) {
-            $crate::__private::branch_confirm_true(&__gs_c, &__gs_nc);
+            $crate::__private::branch_confirm_true(&__gs_nc);
             $then
         } else {
             $crate::__private::branch_confirm_false(&__gs_c, &__gs_nc);
@@ -158,28 +159,16 @@ pub mod __private {
 
     /// Second evaluation, stored complemented in `nc`, its own volatile
     /// slot, so the confirmations keep their own (inverted) immediates.
-    /// It must agree with the first, and both must be valid encodings.
+    /// Nothing is compared here: the arm that is taken checks it.
     ///
     /// The closure goes through `black_box`: the variables it captures
     /// escape, so the compiler has to reload them and recompute the
     /// condition instead of reusing the first result.
     #[inline(always)]
-    pub fn branch_recheck<C: Condition>(c: &Slot, nc: &mut Slot, second: impl FnOnce() -> C) {
+    pub fn branch_recheck<C: Condition>(nc: &mut Slot, second: impl FnOnce() -> C) {
         barrier();
         let second = core::hint::black_box(second);
         nc.0.set(second().raw_complement());
-        barrier();
-        if c.0.get() != !nc.0.get() {
-            glitch_trigger(Reason::Branch);
-        }
-        barrier();
-        if c.0.get() != TRUE && c.0.get() != FALSE {
-            glitch_trigger(C::INVALID);
-        }
-        barrier();
-        if nc.0.get() != !TRUE && nc.0.get() != !FALSE {
-            glitch_trigger(C::INVALID);
-        }
         barrier();
     }
 
@@ -189,17 +178,9 @@ pub mod __private {
     }
 
     #[inline(always)]
-    pub fn branch_confirm_true(c: &Slot, nc: &Slot) {
+    pub fn branch_confirm_true(nc: &Slot) {
         barrier();
         if nc.0.get() != !TRUE {
-            glitch_trigger(Reason::Branch);
-        }
-        barrier();
-        // The branch itself and the check above are two skippable
-        // instructions: a third one, on a fresh read of the first slot,
-        // so that a double glitch (or a branch whose corrupted offset
-        // lands just behind the first check) is not enough.
-        if c.0.get() != TRUE {
             glitch_trigger(Reason::Branch);
         }
         barrier();
@@ -578,9 +559,9 @@ pub fn counted<I: IntoIterator>(iter: I, expected: u32) -> Counted<I::IntoIter> 
     }
 }
 
-/// A loop that must run **exactly** `rounds` times *and whose every
+/// A loop that must run **exactly** `ROUNDS` times *and whose every
 /// round must do its work*: `state = round(i, state)` for `i` in
-/// `0..rounds`, returning the final state.
+/// `0..ROUNDS`, returning the final state.
 ///
 /// [`counted`] proves that the loop header ran the expected number of
 /// times. It cannot see a fault inside one body: where the body is a
@@ -591,15 +572,24 @@ pub fn counted<I: IntoIterator>(iter: I, expected: u32) -> Counted<I::IntoIter> 
 /// matters (key stretching, iterated hashing, a wipe pattern applied
 /// several times).
 ///
-/// The state is kept twice, in two volatile slots, and **each round is
-/// computed twice**, once from each copy; the two copies must be equal
-/// after every round ([`Reason::Step`]). The rounds themselves are
-/// counted by [`counted`]. A round that did not run on one copy leaves
-/// that copy behind for good.
+/// * The number of rounds is a constant of the type, not an argument:
+///   the bound of the loop and the count that is expected at the end are
+///   two different literals of the code (`ROUNDS`, and a tagged constant
+///   computed from it at compile time), so that one corrupted immediate
+///   or register cannot shorten the loop *and* its expectation.
+/// * The state is kept twice, in two volatile slots, and **each round is
+///   computed twice**, once from each copy. A tagged counter is advanced
+///   after each of the two computations, by a different step. After the
+///   loop the counter must hold its expected value and the two copies
+///   must be equal ([`Reason::Step`]): a round that did not run on one
+///   copy leaves that copy behind for good, and a jump over the body
+///   leaves the counter behind.
 ///
-/// **Cost:** `round` is called `2 * rounds` times, and the state is
+/// **Cost:** `round` is called `2 * ROUNDS` times, and the state is
 /// stored twice (`2 * size_of::<T>()` bytes of stack). `round` must be
 /// deterministic and free of side effects that must not happen twice.
+/// The doubling is what a skipped call costs to see; where only the
+/// *count* matters, [`counted`] is the cheaper tool.
 ///
 /// ```
 /// use glitchshield::counted_fold;
@@ -609,7 +599,7 @@ pub fn counted<I: IntoIterator>(iter: I, expected: u32) -> Counted<I::IntoIter> 
 /// }
 ///
 /// let password = 0x0403_0201;
-/// let key = counted_fold(12, password, |_round, key| mix(key));
+/// let key = counted_fold::<12, _>(password, |_round, key| mix(key));
 /// # let mut expected = password;
 /// # for _ in 0..12 { expected = mix(expected); }
 /// # assert_eq!(key, expected);
@@ -618,26 +608,46 @@ pub fn counted<I: IntoIterator>(iter: I, expected: u32) -> Counted<I::IntoIter> 
 /// Like every function that returns a plain value, its result is only
 /// as good as the call: let the caller prove that the routine containing
 /// the loop ran ([`CallStack::assert_ran`](crate::CallStack::assert_ran)).
-pub fn counted_fold<T: Copy + PartialEq>(
-    rounds: u32,
+pub fn counted_fold<const ROUNDS: u32, T: Copy + PartialEq>(
     init: T,
     mut round: impl FnMut(u32, T) -> T,
 ) -> T {
-    // LEVEL: standard (one skipped call or one corrupted move of its
-    // result per iteration)
     let mut first = Volatile::new(init);
     let mut second = Volatile::new(init);
-    for i in counted(0..rounds, rounds) {
+    let mut count = Volatile::new(FOLD_START);
+    let mut i = 0u32;
+    while i < ROUNDS {
         first.set(round(i, first.get()));
+        count.set(count.get().wrapping_add(FOLD_FIRST));
         barrier();
         second.set(round(i, second.get()));
+        count.set(count.get().wrapping_add(FOLD_SECOND));
         barrier();
-        if first.get() != second.get() {
-            glitch_trigger(Reason::Step);
-        }
+        i = i.wrapping_add(1);
     }
-    first.get()
+    if count.get()
+        != const { FOLD_START.wrapping_add(ROUNDS.wrapping_mul(FOLD_FIRST.wrapping_add(FOLD_SECOND))) }
+    {
+        glitch_trigger(Reason::Step);
+    }
+    barrier();
+    // The value that is returned is the one that was compared: a read
+    // that did not happen leaves a register that fails the comparison,
+    // not the initial state in the return register.
+    let result = first.get();
+    if result != second.get() {
+        glitch_trigger(Reason::Step);
+    }
+    result
 }
+
+/// Start value of the counter of [`counted_fold`]: neither `0` nor a
+/// small number.
+const FOLD_START: u32 = 0x3C5A_0F00;
+/// What the first computation of a round adds to it.
+const FOLD_FIRST: u32 = 0x0001_0001;
+/// What the second computation adds.
+const FOLD_SECOND: u32 = 0x0010_0100;
 
 /// Iterator returned by [`counted`]; verifies the trip count when
 /// dropped.
@@ -744,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "glitch: Bool")]
+    #[should_panic(expected = "glitch: Branch")]
     fn hardened_condition_unknown() {
         panic_on_glitch();
         let undecided = GsBool::UNKNOWN;
@@ -752,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "glitch: Bool")]
+    #[should_panic(expected = "glitch: Branch")]
     fn hardened_condition_corrupted() {
         panic_on_glitch();
         let flipped = GsBool::from_raw(GsBool::FALSE.to_raw() ^ 0x10);
@@ -971,16 +981,16 @@ mod tests {
             expected = mix(expected);
         }
         let mut calls = 0;
-        let key = counted_fold(12, 7u32, |_, k| {
+        let key = counted_fold::<12, _>(7u32, |_, k| {
             calls += 1;
             mix(k)
         });
         assert_eq!(key, expected);
         assert_eq!(calls, 24);
-        assert_eq!(counted_fold(0, 5u8, |_, x| x + 1), 5);
+        assert_eq!(counted_fold::<0, _>(5u8, |_, x| x + 1), 5);
         // the round index is passed, and the state can be any `Copy` type
         assert_eq!(
-            counted_fold(4, [0u8; 2], |i, [a, b]| [a + i as u8, b + 1]),
+            counted_fold::<4, _>([0u8; 2], |i, [a, b]| [a + i as u8, b + 1]),
             [6, 4]
         );
     }
@@ -992,7 +1002,7 @@ mod tests {
     fn fold_round_skipped() {
         panic_on_glitch();
         let mut calls = 0;
-        let _ = counted_fold(12, 7u32, |_, k| {
+        let _ = counted_fold::<12, _>(7u32, |_, k| {
             calls += 1;
             if calls == 9 { k } else { mix(k) }
         });

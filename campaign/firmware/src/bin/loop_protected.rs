@@ -51,7 +51,7 @@ fn on_glitch(reason: Reason) {
 #[inline(never)]
 fn stretch(calls: &mut CallStack, password: u32) -> u32 {
     calls.push(ID_STRETCH);
-    let key = counted_fold(STRETCH_ROUNDS, password, |_, key| stretch_round(key));
+    let key = counted_fold::<STRETCH_ROUNDS, _>(password, |_, key| stretch_round(key));
     calls.pop(ID_STRETCH);
     key
 }
