@@ -353,6 +353,16 @@ pub extern "C" fn gs_probe_ct_cond_copy(cond: u32, dst: &mut [u8], src: &[u8]) {
     ct::cond_copy(GsBool::from_raw(cond), dst, src);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_ct_refu32_eq(reference: &ct::RefU32, candidate: u32) -> u32 {
+    reference.eq(candidate).to_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gs_probe_ct_refbytes_eq(reference: &ct::RefBytes<16>, candidate: &[u8]) -> u32 {
+    reference.eq(candidate).to_raw()
+}
+
 // ------------------------------------------------------------------ flow
 
 /// `gs_if!` on a condition read from protected storage (the recommended
