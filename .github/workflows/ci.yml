@@ -211,3 +211,10 @@ jobs:
       - name: run the campaign
         if: steps.detect.outputs.present == 'true'
         run: ${{ env.CAMPAIGN_CMD }}
+      # Cost regression gate: code size, stack high-water mark and executed
+      # instructions of the protected images against campaign/cost-baseline*.txt.
+      - name: cost gate
+        if: steps.detect.outputs.present == 'true'
+        run: >
+          cargo run --release --manifest-path campaign/runner/Cargo.toml --
+          --cost --arch all --quick --cost-baseline campaign/cost-baseline.txt
