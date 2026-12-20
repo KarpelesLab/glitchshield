@@ -1,0 +1,42 @@
+// Copyright the glitchshield (Rust) contributors.
+// Rust port of GlitchShield by ZKNox (see NOTICE).
+// SPDX-License-Identifier: Apache-2.0
+
+#![doc = include_str!("../README.md")]
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
+mod callstack;
+pub mod consts;
+pub mod ct;
+mod flow;
+mod flowsig;
+mod gsbool;
+mod handler;
+mod jitter;
+mod secval;
+mod volatile;
+
+pub use callstack::CallStack;
+#[doc(hidden)]
+pub use flow::__private;
+pub use flow::{SecSwitch, StepCounter, switch_default_attack};
+pub use flowsig::{FlowSig, flowsig_expect, flowsig_step};
+pub use gsbool::GsBool;
+pub use handler::{
+    GlitchHandler, Reason, clear_glitch_handler, glitch_trigger, set_glitch_handler,
+};
+pub use jitter::Jitter;
+pub use secval::{SecU8, SecU16, SecU32};
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    /// Install a handler that panics, so `#[should_panic]` tests can
+    /// observe a detection. Every test installs the same handler, so the
+    /// shared global is not a problem under the parallel test runner.
+    pub fn panic_on_glitch() {
+        crate::set_glitch_handler(|reason| panic!("glitch: {reason:?}"));
+    }
+}

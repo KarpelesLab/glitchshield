@@ -1,0 +1,17 @@
+[package]
+name = "glitchshield"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Countermeasures against fault-injection (glitch) attacks: hardened booleans, integrity-protected values, control-flow checks and constant-time primitives. Rust port of ZKNox's GlitchShield."
+readme = "README.md"
+keywords = ["fault-injection", "glitch", "hardening", "embedded", "constant-time"]
+categories = ["no-std", "no-std::no-alloc", "embedded", "cryptography"]
+include = ["src/**", "README.md", "LICENSE", "NOTICE", "Cargo.toml"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"

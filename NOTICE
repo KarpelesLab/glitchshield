@@ -1,0 +1,21 @@
+glitchshield (Rust)
+
+This crate is a Rust port of GlitchShield, a portable C99 library of
+countermeasures against fault-injection (glitch) attacks, developed by
+ZKNox as part of the ph-vanadium project:
+
+    https://github.com/ZKNoxHQ/ph-vanadium/tree/main/glitchshield
+
+The original work is licensed under the Apache License, Version 2.0, and
+so is this port (see LICENSE).
+
+The design, the hardening techniques, the hardened constants (boolean
+encodings, secure enum constants, incoherent markers) and the reason codes
+come from the original work. This port was derived from upstream commit
+dad78ec29935a641ffa34b2b54aa6bfd4bd82f84.
+
+Changes made relative to the original work: the C sources were rewritten
+in Rust and the API was adapted to Rust idioms (types with methods instead
+of free functions, owned call-stack / flow-signature / jitter state instead
+of globals, a `gs_if!` macro instead of GS_IF/GS_ELSE/GS_ENDIF). The C
+demos and the fault-injection campaign tooling were not ported.

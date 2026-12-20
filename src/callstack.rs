@@ -1,0 +1,248 @@
+//! Function-call protection: a protected stack of function IDs, a "last
+//! completed call" latch and armed tokens.
+
+use crate::consts::{INCOH_ARM, INCOH_CALL};
+use crate::gsbool::assert_bool;
+use crate::handler::{Reason, glitch_trigger};
+use crate::secval::SecU32;
+use crate::volatile::{Volatile, barrier};
+
+/// Protected function-ID stack of depth `N` (16 by default, like
+/// upstream's `GS_CALLSTACK_DEPTH`).
+///
+/// Unlike the C library, which keeps this state in globals, the state is
+/// an ordinary value: create one (possibly in a `static` behind the lock
+/// or cell of your platform) and pass it around.
+///
+/// * [`push`](Self::push) / [`pop`](Self::pop) bracket a protected
+///   function; a skipped call, a skipped return or a rerouted call breaks
+///   the pairing and triggers ([`Reason::CallStack`]).
+/// * [`assert_ran`](Self::assert_ran) lets a caller prove that a callee
+///   really completed.
+/// * [`arm`](Self::arm) / [`disarm_verify`](Self::disarm_verify) protect a
+///   sensitive function against unintended calls ([`Reason::Arm`]).
+///
+/// ```
+/// use glitchshield::{CallStack, consts::*};
+///
+/// const ID_WIPE_KEYS: u32 = ENUM_5;
+/// const TOK_WIPE_KEYS: u32 = ENUM_7;
+///
+/// fn wipe_keys(cs: &mut CallStack) {
+///     cs.push(ID_WIPE_KEYS);
+///     cs.disarm_verify(TOK_WIPE_KEYS); // only callable when authorized
+///     // ... sensitive work ...
+///     cs.pop(ID_WIPE_KEYS);
+/// }
+///
+/// let mut cs: CallStack = CallStack::new();
+/// cs.arm(TOK_WIPE_KEYS);
+/// wipe_keys(&mut cs);
+/// cs.assert_ran(ID_WIPE_KEYS); // the call was not skipped
+/// ```
+#[derive(Debug)]
+pub struct CallStack<const N: usize = 16> {
+    stack: [SecU32; N],
+    top: SecU32,
+    last: SecU32,
+    armed: SecU32,
+}
+
+/// Dual bound check on a depth index freshly read from a secure value.
+fn check_depth(t: u32, limit: u32) {
+    let tc = Volatile::new(t);
+    if tc.get() >= limit {
+        glitch_trigger(Reason::CallStack);
+    }
+    barrier();
+    if tc.get() < limit {
+        barrier();
+    } else {
+        glitch_trigger(Reason::CallStack);
+    }
+}
+
+impl<const N: usize> CallStack<N> {
+    /// An empty stack, nothing armed, no completed call.
+    pub const fn new() -> Self {
+        Self {
+            stack: [const { SecU32::new(INCOH_CALL) }; N],
+            top: SecU32::new(0),
+            last: SecU32::new(INCOH_CALL),
+            armed: SecU32::new(INCOH_ARM),
+        }
+    }
+
+    /// Bounds-checked slot access: dual check, then Rust's own bounds
+    /// check as a third line that also triggers instead of panicking.
+    fn slot(&mut self, index: u32) -> &mut SecU32 {
+        check_depth(index, N as u32);
+        match self.stack.get_mut(index as usize) {
+            Some(slot) => slot,
+            None => glitch_trigger(Reason::CallStack),
+        }
+    }
+
+    /// Enter a protected function. Triggers if the stack is full.
+    pub fn push(&mut self, func_id: u32) {
+        let t = self.top.get();
+        self.slot(t).set(func_id);
+        self.top.inc();
+    }
+
+    /// Leave a protected function: `func_id` must be on top of the stack.
+    /// Latches `func_id` as the last completed call.
+    pub fn pop(&mut self, func_id: u32) {
+        // t == 0 wraps to u32::MAX and is caught by the bound check
+        let t = self.top.get().wrapping_sub(1);
+        let slot = self.slot(t);
+        assert_bool(slot.eq_plain(func_id), Reason::CallStack);
+        slot.set(INCOH_CALL); // scramble the slot
+        self.top.dec();
+        self.last.set(func_id);
+    }
+
+    /// Check, without popping, that `func_id` is the function currently
+    /// executing.
+    pub fn expect_top(&mut self, func_id: u32) {
+        let t = self.top.get().wrapping_sub(1);
+        assert_bool(self.slot(t).eq_plain(func_id), Reason::CallStack);
+    }
+
+    /// Check that the last completed protected call was `func_id`, and
+    /// consume that latch.
+    pub fn assert_ran(&mut self, func_id: u32) {
+        assert_bool(self.last.eq_plain(func_id), Reason::CallStack);
+        self.last.set(INCOH_CALL);
+    }
+
+    /// Authorize one call of the function guarded by `token`.
+    pub fn arm(&mut self, token: u32) {
+        self.armed.set(token);
+    }
+
+    /// At the top of a guarded function: trigger ([`Reason::Arm`]) unless
+    /// `token` was armed, then consume the authorization.
+    pub fn disarm_verify(&mut self, token: u32) {
+        assert_bool(self.armed.eq_plain(token), Reason::Arm);
+        self.armed.set(INCOH_ARM);
+    }
+
+    /// Re-initialize the whole state (boot, or between test runs).
+    pub fn reset(&mut self) {
+        for slot in &mut self.stack {
+            slot.set(INCOH_CALL);
+        }
+        self.top.set(0);
+        self.last.set(INCOH_CALL);
+        self.armed.set(INCOH_ARM);
+    }
+}
+
+impl<const N: usize> Default for CallStack<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consts::*;
+    use crate::testutil::panic_on_glitch;
+
+    #[test]
+    fn nested_calls() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        cs.push(ENUM_0);
+        cs.expect_top(ENUM_0);
+        cs.push(ENUM_1);
+        cs.expect_top(ENUM_1);
+        cs.pop(ENUM_1);
+        cs.assert_ran(ENUM_1);
+        cs.pop(ENUM_0);
+        cs.assert_ran(ENUM_0);
+        cs.arm(ENUM_7);
+        cs.disarm_verify(ENUM_7);
+        cs.reset();
+        cs.push(ENUM_2);
+        cs.pop(ENUM_2);
+    }
+
+    #[test]
+    fn full_depth() {
+        panic_on_glitch();
+        let mut cs = CallStack::<4>::new();
+        for id in &ENUMS[..4] {
+            cs.push(*id);
+        }
+        for id in ENUMS[..4].iter().rev() {
+            cs.pop(*id);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: CallStack")]
+    fn overflow() {
+        panic_on_glitch();
+        let mut cs = CallStack::<2>::new();
+        cs.push(ENUM_0);
+        cs.push(ENUM_1);
+        cs.push(ENUM_2);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: CallStack")]
+    fn underflow() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        cs.pop(ENUM_0);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: CallStack")]
+    fn mismatched_pop() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        cs.push(ENUM_0);
+        cs.pop(ENUM_1);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: CallStack")]
+    fn skipped_call() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        cs.assert_ran(ENUM_0);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: CallStack")]
+    fn latch_is_consumed() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        cs.push(ENUM_0);
+        cs.pop(ENUM_0);
+        cs.assert_ran(ENUM_0);
+        cs.assert_ran(ENUM_0);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Arm")]
+    fn unarmed_call() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        cs.disarm_verify(ENUM_7);
+    }
+
+    #[test]
+    #[should_panic(expected = "glitch: Arm")]
+    fn authorization_is_single_use() {
+        panic_on_glitch();
+        let mut cs: CallStack = CallStack::new();
+        cs.arm(ENUM_7);
+        cs.disarm_verify(ENUM_7);
+        cs.disarm_verify(ENUM_7);
+    }
+}
