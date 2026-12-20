@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
 description = "Countermeasures against fault-injection (glitch) attacks: hardened booleans, integrity-protected values, control-flow checks and constant-time primitives. Rust port of ZKNox's GlitchShield."
+repository = "https://github.com/KarpelesLab/glitchshield"
 readme = "README.md"
 keywords = ["fault-injection", "glitch", "hardening", "embedded", "constant-time"]
 categories = ["no-std", "no-std::no-alloc", "embedded", "cryptography"]
