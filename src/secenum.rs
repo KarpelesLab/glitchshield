@@ -8,7 +8,7 @@ use crate::handler::{Reason, glitch_trigger};
 use crate::secval::SecU32;
 
 /// Declare an enum whose variants are encoded with the crate's secure
-/// constants ([`consts::ALL_ENUMS`](crate::consts::ALL_ENUMS), pairwise
+/// constants ([`consts::ENUMS`](crate::consts::ENUMS), pairwise
 /// Hamming distance of at least 8), for use with [`SecState`].
 ///
 /// ```
@@ -62,7 +62,7 @@ macro_rules! gs_enum {
     ) => {
         $crate::gs_enum!(
             @build $meta [$vis] $name
-            [$($done)* $(#[$vmeta])* $variant = $crate::consts::ALL_ENUMS[$idx],]
+            [$($done)* $(#[$vmeta])* $variant = $crate::consts::ENUMS[$idx],]
             [$idx + 1usize]
             $($rest)*
         );
@@ -306,7 +306,7 @@ mod tests {
         assert_eq!(Lock::VARIANTS.len(), 3);
         assert_eq!(One::VARIANTS, &[One::Only]);
         assert_eq!(Full::VARIANTS.len(), 32);
-        for (v, code) in Full::VARIANTS.iter().zip(ALL_ENUMS) {
+        for (v, code) in Full::VARIANTS.iter().zip(ENUMS) {
             assert_eq!(v.code(), code);
         }
         assert_eq!(Full::V31.code(), ENUM_31);

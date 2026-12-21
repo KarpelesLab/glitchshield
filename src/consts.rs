@@ -92,15 +92,10 @@ pub const ENUM_30: u32 = 0xCF84_2E87;
 /// Secure enum constant 31.
 pub const ENUM_31: u32 = 0x7707_E3E5;
 
-/// The sixteen secure enum constants of upstream GlitchShield
-/// (`ENUM_0..=ENUM_15`), indexable.
-pub const ENUMS: [u32; 16] = [
-    ENUM_0, ENUM_1, ENUM_2, ENUM_3, ENUM_4, ENUM_5, ENUM_6, ENUM_7, ENUM_8, ENUM_9, ENUM_10,
-    ENUM_11, ENUM_12, ENUM_13, ENUM_14, ENUM_15,
-];
-
-/// All thirty-two secure enum constants (`ENUM_0..=ENUM_31`), indexable.
-pub const ALL_ENUMS: [u32; 32] = [
+/// The thirty-two secure enum constants (`ENUM_0..=ENUM_31`), indexable.
+/// [`gs_enum!`](crate::gs_enum) takes the codes of its variants from here,
+/// in order.
+pub const ENUMS: [u32; 32] = [
     ENUM_0, ENUM_1, ENUM_2, ENUM_3, ENUM_4, ENUM_5, ENUM_6, ENUM_7, ENUM_8, ENUM_9, ENUM_10,
     ENUM_11, ENUM_12, ENUM_13, ENUM_14, ENUM_15, ENUM_16, ENUM_17, ENUM_18, ENUM_19, ENUM_20,
     ENUM_21, ENUM_22, ENUM_23, ENUM_24, ENUM_25, ENUM_26, ENUM_27, ENUM_28, ENUM_29, ENUM_30,
@@ -171,7 +166,7 @@ pub const fn well_separated(values: &[u32]) -> bool {
     true
 }
 
-const _: () = assert!(well_separated(&ALL_ENUMS));
+const _: () = assert!(well_separated(&ENUMS));
 
 /// Where every flow signature starts.
 pub(crate) const FLOW_START: u32 = 0x2388_988C;
@@ -184,7 +179,7 @@ mod tests {
     #[test]
     fn separation_checker() {
         assert!(well_separated(&[]));
-        assert!(well_separated(&ENUMS));
+        assert!(well_separated(&ENUMS[..16]));
         assert!(well_separated(&[0x5A3C_96E1, ENUM_0, ENUM_31]));
         // popcount out of the window
         assert!(!well_separated(&[0x0000_007F]));
@@ -207,12 +202,11 @@ mod tests {
         ];
         let all = bools
             .iter()
-            .chain(&ALL_ENUMS)
+            .chain(&ENUMS)
             .chain(&[FLOW_START])
             .copied()
             .collect::<std::vec::Vec<u32>>();
         assert_eq!(all.len(), 36);
-        assert_eq!(ALL_ENUMS[..16], ENUMS);
 
         for (i, a) in all.iter().enumerate() {
             // far from the all-zero and all-one bus-fault patterns
@@ -225,8 +219,7 @@ mod tests {
             }
         }
         // the second bank was generated against a tighter window
-        for (i, a) in ALL_ENUMS.iter().enumerate().skip(16) {
-            assert_eq!(*a, ALL_ENUMS[i]);
+        for a in ENUMS.iter().skip(16) {
             for b in all.iter().filter(|b| *b != a) {
                 assert!((10..=22).contains(&(a ^ b).count_ones()));
             }
