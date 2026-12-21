@@ -11,10 +11,17 @@ description = "Bare-metal RV32 / ARMv6-M victim firmware for the glitchshield fa
 [workspace]
 
 [dependencies]
-# Through a symlink inside this crate on purpose: cargo hashes the absolute
+# Through symlinks inside this crate on purpose: cargo hashes the absolute
 # path of a dependency that lies outside the workspace root into its
 # symbol names, which changes the function order in .text, and with it the
 # fault counts, from one checkout directory to another.
+#
+# `gs-root` is a directory of links to the manifest, the sources and the
+# README of the library, not one link to the repository root: a link to a
+# directory that contains this crate sends cargo's listing of the package
+# files (first build, before the build script has run) around the loop
+# until it fails, depending on the order in which the file system lists
+# the directory.
 glitchshield = { path = "gs-root" }
 
 [lib]
