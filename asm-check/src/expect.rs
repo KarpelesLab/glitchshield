@@ -78,8 +78,8 @@ pub enum Check {
     /// values that the source keeps in their own volatile slot.
     Stores(u32),
     /// At least this many ordering comparisons (`<`, `<=`, ...; the
-    /// guards themselves are equality tests): a condition that must be
-    /// evaluated more than once.
+    /// guards themselves are equality tests): an ordering that each
+    /// domain computes for itself.
     OrderedCompares(u32),
     /// At least this many calls through a register that the checker
     /// could not resolve. A row WITHOUT this check fails on any such
@@ -254,7 +254,6 @@ pub const TABLE: &[Row] = &[
         &[Guards(1), Consts(&[FALSE])],
         "as assert_true, with FALSE and !FALSE",
     ),
-    row("gs_probe_bool_is_true", &[Guards(2)], ""),
     row(
         "gs_probe_bool_from_bool",
         &[DECISION, BranchFree, NoSelectBranch, MaxCondBranches(0)],
@@ -398,19 +397,9 @@ pub const TABLE: &[Row] = &[
     ),
     // -------------------------------------------------------------- flow
     row(
-        "gs_probe_if_secu32",
-        &[Guards(7), OrderedCompares(2), BOOL_DUAL, BranchFree],
-        "",
-    ),
-    row(
-        "gs_probe_if_plain",
-        &[Guards(3), OrderedCompares(2), BOOL_DUAL, BranchFree],
-        "OrderedCompares(2): the condition (`a <= b`) is computed twice, the second time on inputs reloaded after the black box; each arm checks the second evaluation",
-    ),
-    row(
-        "gs_probe_if_gsbool",
+        "gs_probe_if",
         &[Guards(3), BOOL_DUAL, BranchFree],
-        "a GsBool condition is never converted to a bool; each arm checks the second evaluation",
+        "the word of the condition and its complement in two slots, never a bool: the arm that is taken checks the complement against its own inverted immediate, and the else arm also requires the word to be FALSE",
     ),
     row(
         "gs_probe_counted_fold",
@@ -435,8 +424,8 @@ pub const TABLE: &[Row] = &[
     ),
     row(
         "gs_probe_state_get",
-        &[Guards(6), BOOL_DUAL],
-        "one eq_plain + gs_if! per variant; falls into the trigger (Reason::State) if none matches",
+        &[Guards(5), BOOL_DUAL],
+        "per variant (a loop, counted once unless unrolled): one eq, evaluated once, and the three checks of gs_if!; then the test that ends the loop into the trigger (Reason::State) if none matches",
     ),
     row("gs_probe_state_set", &[], "set + eq_plain + assert_bool"),
     row(
@@ -513,12 +502,6 @@ pub const TABLE: &[Row] = &[
     ),
     // ----------------------------------------------------------- handler
     Row {
-        func: "gs_probe_clear_handler",
-        handler: Some(Handler::Registered),
-        checks: &[Stores(2)],
-        note: "writes both words of the pair (null and its complement)",
-    },
-    Row {
         func: "gs_probe_set_handler",
         handler: Some(Handler::Registered),
         checks: &[Stores(2)],
@@ -547,7 +530,10 @@ pub const TABLE: &[Row] = &[
 /// and also if an entry here names something that no longer exists.
 pub const UNPROBED: &[(&str, &str)] = &[
     // constructors and `const` helpers: no check to fold
-    ("flow::new", "const constructors"),
+    (
+        "flow::new",
+        "const constructor; and gs_if! support, probed through gs_probe_if",
+    ),
     ("flowsig::new", "const constructor"),
     (
         "secenum::new",
@@ -569,29 +555,14 @@ pub const UNPROBED: &[(&str, &str)] = &[
     // gs_probe_secu32_inc, and the compiler then merges the two symbols.
     ("flow::next", "one SecU32::inc: gs_probe_secu32_inc"),
     // the same code as a probed function
+    ("flow::taken", "gs_if! support, probed through gs_probe_if"),
     (
-        "flow::branch_slot",
-        "gs_if! support, probed through gs_probe_if_*",
+        "flow::confirm_true",
+        "gs_if! support, probed through gs_probe_if",
     ),
     (
-        "flow::branch_decide",
-        "gs_if! support, probed through gs_probe_if_*",
-    ),
-    (
-        "flow::branch_recheck",
-        "gs_if! support, probed through gs_probe_if_*",
-    ),
-    (
-        "flow::branch_taken",
-        "gs_if! support, probed through gs_probe_if_*",
-    ),
-    (
-        "flow::branch_confirm_true",
-        "gs_if! support, probed through gs_probe_if_*",
-    ),
-    (
-        "flow::branch_confirm_false",
-        "gs_if! support, probed through gs_probe_if_*",
+        "flow::confirm_false",
+        "gs_if! support, probed through gs_probe_if",
     ),
     // macro-generated twins: same `decide` / `compute` body as the probed
     // sibling, with another pair of closures

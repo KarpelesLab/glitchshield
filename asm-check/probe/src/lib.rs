@@ -56,13 +56,6 @@ pub extern "C" fn gs_probe_set_handler(handler: fn(glitchshield::Reason)) {
     glitchshield::set_glitch_handler(handler);
 }
 
-/// Makes `clear_glitch_handler` part of the image.
-#[cfg(not(feature = "link-handler"))]
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_clear_handler() {
-    glitchshield::clear_glitch_handler();
-}
-
 // ---------------------------------------------------------------- GsBool
 
 /// The `const` encoder, at run time: only `black_box` keeps the mask
@@ -82,11 +75,6 @@ pub extern "C" fn gs_probe_bool_from(b: bool) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn gs_probe_bool_from_compare(a: u32, b: u32) -> u32 {
     GsBool::from(a < b).to_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_bool_is_true(b: u32) -> bool {
-    GsBool::from_raw(b).is_true()
 }
 
 #[unsafe(no_mangle)]
@@ -227,33 +215,9 @@ pub extern "C" fn gs_probe_ct_cond_copy(cond: u32, dst: &mut [u8], src: &[u8]) {
 
 // ------------------------------------------------------------------ flow
 
-/// `gs_if!` on a condition read from protected storage (the recommended
-/// use): each evaluation of the condition re-reads and re-verifies it.
+/// `gs_if!`: the condition is never converted to a `bool`.
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_if_secu32(tries: &SecU32, max: &SecU32) -> u32 {
-    gs_if!((tries.get() <= max.get()) {
-        0x1111_1111
-    } else {
-        0x2222_2222
-    })
-}
-
-/// `gs_if!` on plain register values. The condition is an ORDERING
-/// comparison on purpose: every guard of the macro is an equality test,
-/// so the ordering comparisons of the listing are exactly the evaluations
-/// of the condition, and there must be two of them.
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_if_plain(a: u32, b: u32) -> u32 {
-    gs_if!((a <= b) {
-        0x1111_1111
-    } else {
-        0x2222_2222
-    })
-}
-
-/// `gs_if!` on a hardened condition: never converted to a `bool`.
-#[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_if_gsbool(cond: u32) -> u32 {
+pub extern "C" fn gs_probe_if(cond: u32) -> u32 {
     gs_if!((GsBool::from_raw(cond)) {
         0x1111_1111
     } else {

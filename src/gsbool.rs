@@ -73,9 +73,8 @@ pub(crate) fn mask_nonzero(x: u32) -> u32 {
 /// * gate with [`assert_true`](Self::assert_true) /
 ///   [`assert_false`](Self::assert_false), which only return on the
 ///   expected value;
-/// * branch with `gs_if!((flag) { .. } else { .. })`: the macro
-///   evaluates the condition twice and checks the second evaluation in
-///   the arm that was taken;
+/// * branch with `gs_if!((flag) { .. } else { .. })`: the arm that is
+///   taken checks the complement of the decision;
 /// * record the decision in the [`FlowSig`](crate::FlowSig) of the
 ///   operation ([`grant`](crate::FlowSig::grant)) and let the protected
 ///   action take what it needs from that signature: unlike a check,
@@ -84,10 +83,8 @@ pub(crate) fn mask_nonzero(x: u32) -> u32 {
 /// **Footguns.** `==` / `!=` on `GsBool` (from `PartialEq`) are plain,
 /// single, non-redundant comparisons of the raw words, which do not
 /// validate their operands: fine for tests and logging, never for a
-/// security decision (use the gates above). Likewise the `bool`
-/// returned by [`is_true`](Self::is_true) is an ordinary one-bit value
-/// again: only feed it to [`gs_if!`](crate::gs_if), never to a bare
-/// `if`.
+/// security decision (use the gates above). There is no conversion to a
+/// `bool`: a `bool` is one bit away from the opposite decision.
 ///
 /// ```
 /// use glitchshield::{GsBool, SecU32, gs_if};
@@ -142,8 +139,7 @@ impl GsBool {
     ///
     /// **For a `bool` computed at run time use `GsBool::from(b)`**
     /// (or `b.into()`): same result, with the mask behind a value barrier
-    /// that the optimizer must honour. `gs_if!` does so for a
-    /// `bool` condition.
+    /// that the optimizer must honour.
     ///
     /// ```
     /// use glitchshield::GsBool;
@@ -242,28 +238,6 @@ impl GsBool {
     pub fn assert_false(self) {
         assert_not_bool(self, Reason::Branch);
     }
-
-    /// Decode to a plain `bool`, after validation and with a
-    /// complement-domain cross-check of the decision.
-    ///
-    /// The returned `bool` is an ordinary one-bit-away-from-wrong value
-    /// again: never test it with a bare `if`. Use it as the condition of
-    /// [`gs_if!`](crate::gs_if) (which evaluates it twice), or skip the
-    /// decoding altogether with
-    /// [`assert_true`](Self::assert_true).
-    #[must_use]
-    pub fn is_true(self) -> bool {
-        let c = Volatile::new(self.0);
-        self.verify();
-        let r = c.get() == TRUE;
-        barrier();
-        let nc = Volatile::new(!c.get());
-        barrier();
-        if r != (nc.get() == !TRUE) {
-            glitch_trigger(Reason::Bool);
-        }
-        r
-    }
 }
 
 /// Dual-checked "`b` must be `TRUE`" with a caller-chosen reason code.
@@ -292,14 +266,6 @@ fn assert_encoding(b: GsBool, expected: u32, reason: Reason) {
 #[inline(always)]
 pub(crate) fn encode_bool(b: bool) -> u32 {
     FALSE ^ (opaque(0u32.wrapping_sub(b as u32)) & DELTA)
-}
-
-/// Complement of the run-time encoding of a plain `bool`, in a different
-/// form from [`encode_bool`]: the mask is all-ones for `false` and
-/// selects from `!TRUE`.
-#[inline(always)]
-pub(crate) fn encode_bool_complement(b: bool) -> u32 {
-    !TRUE ^ (opaque((b as u32).wrapping_sub(1)) & DELTA)
 }
 
 // ------------------------------------------------------------ selectors
@@ -523,8 +489,6 @@ mod tests {
         assert_eq!([T | T, T | F, F | T, F | F], [T, T, T, F]);
         T.assert_true();
         F.assert_false();
-        assert!(T.is_true());
-        assert!(!F.is_true());
 
         let mut latch = T;
         latch &= T;
@@ -539,8 +503,6 @@ mod tests {
         assert_eq!(latch, T);
         assert_eq!(GsBool::from(true), T);
         assert_eq!(GsBool::from(false), F);
-        assert_eq!(encode_bool_complement(true), !TRUE);
-        assert_eq!(encode_bool_complement(false), !FALSE);
         assert_eq!(GsBool::default(), GsBool::UNKNOWN);
     }
 

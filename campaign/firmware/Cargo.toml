@@ -95,11 +95,6 @@ test = false
 bench = false
 
 [[bin]]
-name = "gsif_only"
-test = false
-bench = false
-
-[[bin]]
 name = "selftest"
 test = false
 bench = false

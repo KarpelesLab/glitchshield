@@ -303,15 +303,6 @@ mod registered {
         HANDLER.set(Some(handler));
     }
 
-    /// Remove the reaction callback. A detection then goes straight to the
-    /// containment loop.
-    ///
-    /// Not available with the `link-handler` feature. See
-    /// [`set_glitch_handler`] for the concurrency rules.
-    pub fn clear_glitch_handler() {
-        HANDLER.set(None);
-    }
-
     #[inline(always)]
     pub(super) fn call_handler(reason: Reason) {
         HANDLER.call(reason, contain);
@@ -319,7 +310,7 @@ mod registered {
 }
 
 #[cfg(not(feature = "link-handler"))]
-pub use registered::{GlitchHandler, clear_glitch_handler, set_glitch_handler};
+pub use registered::{GlitchHandler, set_glitch_handler};
 
 #[cfg(not(feature = "link-handler"))]
 use registered::call_handler;
@@ -380,8 +371,8 @@ pub(crate) use linked::set_glitch_handler;
 ///   stored with the complement of its address and verified before each of
 ///   the two calls; without a handler, or if the stored pair is corrupted,
 ///   the reaction is the containment loop alone.
-/// * With the cargo feature **`link-handler`**, `set_glitch_handler`,
-///   `clear_glitch_handler` and `GlitchHandler` do not exist. Instead the
+/// * With the cargo feature **`link-handler`**, `set_glitch_handler`
+///   and `GlitchHandler` do not exist. Instead the
 ///   final binary **must** define the following function exactly once
 ///   (a missing definition is a link error, like a missing
 ///   `#[panic_handler]`):

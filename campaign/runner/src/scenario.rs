@@ -19,9 +19,6 @@ pub enum Role {
     /// Written with the library. Gated (per-image baseline lines) and
     /// its successful faults are listed.
     Protected,
-    /// A deliberately partial use of the library, measured for
-    /// information: listed, not gated.
-    Probe,
 }
 
 /// One firmware image (`../firmware/src/bin/<name>.rs`).
@@ -343,7 +340,6 @@ pub const SCENARIOS: [Scenario; 6] = [
             victim("pin_unprotected", Role::Unprotected),
             victim("pin_protected_basic", Role::Protected),
             victim("pin_protected", Role::Protected),
-            victim("gsif_only", Role::Probe),
         ],
         cases: &WRONG_PINS,
         legit: &[RIGHT_PIN],

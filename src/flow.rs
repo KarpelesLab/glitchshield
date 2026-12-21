@@ -1,84 +1,60 @@
-//! Flow-control protection: redundant branches and step counters.
+//! Flow-control protection: checked branches and step counters.
 
 use crate::gsbool::assert_bool;
 use crate::handler::{Reason, glitch_trigger};
 use crate::secval::SecU32;
 use crate::volatile::{Volatile, barrier};
 
-/// Redundant `if` / `else`.
+/// `if` / `else` on a [`GsBool`](crate::GsBool), checked on both sides.
 ///
 /// ```
 /// use glitchshield::{SecU32, gs_if};
 ///
-/// // Preferred: a hardened condition (`GsBool`), never a plain `bool`.
 /// let tries = SecU32::new(2);
-/// let allowed = gs_if!((!tries.eq(3)) { true } else { false });
-/// assert!(allowed);
-///
-/// // Plain `bool` condition.
-/// let tries = 2u32;
-/// let allowed = gs_if!((tries < 3) { true } else { false });
+/// let allowed = gs_if!((tries.lt(3)) { true } else { false });
 /// assert!(allowed);
 /// ```
 ///
-/// The condition, in parentheses, is either a [`GsBool`](crate::GsBool) or a plain
-/// `bool` expression. The `else` block is optional. Like a regular `if`,
-/// the macro is an expression, and `return` / `break` / `continue` inside
-/// the **blocks** behave as usual.
+/// The condition, in parentheses, is a [`GsBool`](crate::GsBool); it is
+/// evaluated once. The `else` block is optional. Like a regular `if`, the
+/// macro is an expression, and `return` / `break` / `continue` inside the
+/// blocks behave as usual.
+///
+/// A plain `bool` is not accepted: a `bool` is one bit, and nothing done
+/// to it afterwards makes the comparison that produced it stronger.
+/// Produce the decision with a hardened comparison
+/// ([`SecU32::eq`](crate::SecU32::eq), [`SecBytes::eq`](crate::SecBytes::eq),
+/// [`SecState::is`](crate::SecState::is), ...).
 ///
 /// # What it does
 ///
-/// 1. The condition is evaluated a first time and its hardened encoding
-///    is stored in a volatile slot.
-/// 2. The condition is evaluated a **second time**, inside a closure that
-///    went through an optimizer black box, and the *complement* of its
-///    hardened encoding is stored in a second volatile slot.
-/// 3. The branch is taken on the first slot. The arm that was taken
-///    then requires the second slot to hold the complement of its own
-///    encoding ([`Reason::Branch`]); the `else` arm, which is also where
-///    anything that is not `TRUE` arrives, requires the first slot to
-///    hold `FALSE` as well. A condition that is no encoding
-///    ([`GsBool::UNKNOWN`](crate::GsBool::UNKNOWN), a corrupted word) therefore ends there.
-///
-/// A `GsBool` condition is never converted to a `bool`: the only plain
-/// comparisons are the ones against the hardened encodings above.
+/// The word of the condition is stored in one volatile slot and its
+/// complement in another. The branch is taken on the first slot being
+/// `TRUE`. The arm that was taken then requires the *second* slot to hold
+/// the complement of its own encoding; the `else` arm, which is also
+/// where anything that is not `TRUE` arrives, requires the first slot to
+/// hold `FALSE` as well ([`Reason::Branch`]). A condition that is no
+/// encoding ([`GsBool::UNKNOWN`](crate::GsBool::UNKNOWN), a corrupted
+/// word) therefore ends there. The condition is never converted to a
+/// `bool`.
 ///
 /// # What it protects, and what it does not
 ///
 /// * **Covered:** a skipped or inverted conditional branch, a corrupted
-///   decision value, an invalid/undecided `GsBool`. A jump that lands
-///   *inside* an arm, behind its check, is not: make the action need the
-///   decision ([`FlowSig`](crate::FlowSig)).
-/// * **`GsBool` condition:** the decision is as strong as whatever
-///   produced the value ([`SecU32::eq`](crate::SecU32::eq),
-///   [`ct::eq`](crate::ct::eq), ... are dual-domain themselves). This is
-///   the form to use for security decisions.
-/// * **`bool` condition:** the comparison is redundant only in *time*.
-///   The black box makes the compiler reload the variables the condition
-///   uses and recompute it, so one glitched compare instruction is caught
-///   by the other evaluation. But both evaluations are the same
-///   computation on the same inputs, in the same domain: a fault on an
-///   input *before* the macro (or on a `bool` computed earlier and merely
-///   named here) is replayed identically, and the same glitch repeated on
-///   both compares passes. `core::hint::black_box` is also a best-effort
-///   facility: check the generated code for your target.
-///
-/// # Restrictions
-///
-/// The condition is evaluated twice, so it must be side-effect-free and
-/// stable. Its second evaluation runs in a closure, so it cannot contain
-/// `return`, `break`, `continue`, `?` or `.await` (the blocks can).
+///   decision word, an invalid or undecided `GsBool`.
+/// * **Not covered:** a jump that lands *inside* an arm, behind its
+///   check. Make the action need the decision
+///   ([`FlowSig`](crate::FlowSig)).
+/// * The decision is as strong as whatever produced the `GsBool`.
 #[macro_export]
 macro_rules! gs_if {
     (($cond:expr) $then:block else $else:block) => {{
-        let __gs_c = $crate::__private::branch_decide($cond);
-        let mut __gs_nc = $crate::__private::branch_slot();
-        $crate::__private::branch_recheck(&mut __gs_nc, || $cond);
-        if $crate::__private::branch_taken(&__gs_c) {
-            $crate::__private::branch_confirm_true(&__gs_nc);
+        let __gs_branch = $crate::__private::Branch::new($cond);
+        if __gs_branch.taken() {
+            __gs_branch.confirm_true();
             $then
         } else {
-            $crate::__private::branch_confirm_false(&__gs_c, &__gs_nc);
+            __gs_branch.confirm_false();
             $else
         }
     }};
@@ -97,104 +73,50 @@ pub mod __private {
     const TRUE: u32 = GsBool::TRUE.to_raw();
     const FALSE: u32 = GsBool::FALSE.to_raw();
 
-    mod sealed {
-        pub trait Sealed {}
-        impl Sealed for bool {}
-        impl Sealed for crate::gsbool::GsBool {}
+    /// A branch decision: the word of the condition and its complement,
+    /// each in a volatile slot of its own, so that the confirmations keep
+    /// their own (inverted) immediates.
+    pub struct Branch {
+        c: Volatile<u32>,
+        nc: Volatile<u32>,
     }
 
-    /// What `gs_if!` accepts as a condition: `bool` or `GsBool`.
-    pub trait Condition: sealed::Sealed + Copy {
-        /// Reason reported when the encoding is neither TRUE nor FALSE.
-        const INVALID: Reason;
-        /// Hardened encoding of the condition.
-        fn raw(self) -> u32;
-        /// Complement of the hardened encoding.
-        fn raw_complement(self) -> u32;
-    }
-
-    impl Condition for bool {
-        const INVALID: Reason = Reason::Branch;
+    impl Branch {
         #[inline(always)]
-        fn raw(self) -> u32 {
-            // branchless: mask in a volatile slot, then arithmetic
-            crate::gsbool::encode_bool(self)
+        pub fn new(cond: GsBool) -> Self {
+            let c = Volatile::new(cond.to_raw());
+            barrier();
+            let nc = Volatile::new(!cond.to_raw());
+            barrier();
+            Self { c, nc }
         }
+
         #[inline(always)]
-        fn raw_complement(self) -> u32 {
-            // Branchless, and in a different form from `raw`: the mask
-            // is all-ones for `false` and selects from `!TRUE`.
-            crate::gsbool::encode_bool_complement(self)
+        pub fn taken(&self) -> bool {
+            self.c.get() == TRUE
         }
-    }
 
-    impl Condition for GsBool {
-        const INVALID: Reason = Reason::Bool;
         #[inline(always)]
-        fn raw(self) -> u32 {
-            self.to_raw()
+        pub fn confirm_true(&self) {
+            barrier();
+            if self.nc.get() != !TRUE {
+                glitch_trigger(Reason::Branch);
+            }
+            barrier();
         }
+
         #[inline(always)]
-        fn raw_complement(self) -> u32 {
-            !self.to_raw()
+        pub fn confirm_false(&self) {
+            barrier();
+            if self.c.get() != FALSE {
+                glitch_trigger(Reason::Branch);
+            }
+            barrier();
+            if self.nc.get() != !FALSE {
+                glitch_trigger(Reason::Branch);
+            }
+            barrier();
         }
-    }
-
-    /// Opaque volatile slot holding a branch decision.
-    pub struct Slot(Volatile<u32>);
-
-    /// A slot holding "no decision": fails every check until written.
-    #[inline(always)]
-    pub fn branch_slot() -> Slot {
-        Slot(Volatile::new(GsBool::UNKNOWN.to_raw()))
-    }
-
-    /// First evaluation of the condition.
-    #[inline(always)]
-    pub fn branch_decide<C: Condition>(first: C) -> Slot {
-        Slot(Volatile::new(first.raw()))
-    }
-
-    /// Second evaluation, stored complemented in `nc`, its own volatile
-    /// slot, so the confirmations keep their own (inverted) immediates.
-    /// Nothing is compared here: the arm that is taken checks it.
-    ///
-    /// The closure goes through `black_box`: the variables it captures
-    /// escape, so the compiler has to reload them and recompute the
-    /// condition instead of reusing the first result.
-    #[inline(always)]
-    pub fn branch_recheck<C: Condition>(nc: &mut Slot, second: impl FnOnce() -> C) {
-        barrier();
-        let second = core::hint::black_box(second);
-        nc.0.set(second().raw_complement());
-        barrier();
-    }
-
-    #[inline(always)]
-    pub fn branch_taken(c: &Slot) -> bool {
-        c.0.get() == TRUE
-    }
-
-    #[inline(always)]
-    pub fn branch_confirm_true(nc: &Slot) {
-        barrier();
-        if nc.0.get() != !TRUE {
-            glitch_trigger(Reason::Branch);
-        }
-        barrier();
-    }
-
-    #[inline(always)]
-    pub fn branch_confirm_false(c: &Slot, nc: &Slot) {
-        barrier();
-        if c.0.get() != FALSE {
-            glitch_trigger(Reason::Branch);
-        }
-        barrier();
-        if nc.0.get() != !FALSE {
-            glitch_trigger(Reason::Branch);
-        }
-        barrier();
     }
 }
 
@@ -370,48 +292,41 @@ mod tests {
     use crate::testutil::panic_on_glitch;
 
     fn classify(x: u32) -> u32 {
-        gs_if!((x > 10) {
+        let x = SecU32::new(x);
+        gs_if!((x.gt(10)) {
             return 1;
         });
-        gs_if!((x == 0) { 2 } else { 3 })
+        gs_if!((x.eq(0)) { 2 } else { 3 })
     }
 
     #[test]
-    fn redundant_if() {
+    fn branches() {
         panic_on_glitch();
         assert_eq!(classify(11), 1);
         assert_eq!(classify(0), 2);
         assert_eq!(classify(5), 3);
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Branch")]
-    fn unstable_condition() {
-        panic_on_glitch();
-        let mut calls = 0;
-        let mut flaky = || {
-            calls += 1;
-            calls == 1
-        };
-        gs_if!((flaky()) {});
-    }
-
-    #[test]
-    fn hardened_condition() {
-        panic_on_glitch();
-        let a = SecU32::new(5);
-        let b = SecU32::new(5);
-        assert_eq!(gs_if!((a.eq(&b)) { 1 } else { 2 }), 1);
-        assert_eq!(gs_if!((a.eq(6)) { 1 } else { 2 }), 2);
         assert_eq!(gs_if!((GsBool::TRUE & !GsBool::FALSE) { 1 } else { 2 }), 1);
         let mut hit = false;
         gs_if!((GsBool::TRUE) { hit = true; });
         assert!(hit);
     }
 
+    /// The condition is evaluated once.
+    #[test]
+    fn condition_evaluated_once() {
+        panic_on_glitch();
+        let mut calls = 0;
+        let mut decide = || {
+            calls += 1;
+            GsBool::TRUE
+        };
+        gs_if!((decide()) {});
+        assert_eq!(calls, 1);
+    }
+
     #[test]
     #[should_panic(expected = "glitch: Branch")]
-    fn hardened_condition_unknown() {
+    fn condition_unknown() {
         panic_on_glitch();
         let undecided = GsBool::UNKNOWN;
         gs_if!((undecided) {});
@@ -419,22 +334,10 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "glitch: Branch")]
-    fn hardened_condition_corrupted() {
+    fn condition_corrupted() {
         panic_on_glitch();
         let flipped = GsBool::from_raw(GsBool::FALSE.to_raw() ^ 0x10);
         gs_if!((flipped) {} else {});
-    }
-
-    #[test]
-    #[should_panic(expected = "glitch: Branch")]
-    fn hardened_condition_unstable() {
-        panic_on_glitch();
-        let mut calls = 0;
-        let mut flaky = || {
-            calls += 1;
-            GsBool::from_bool(calls == 1)
-        };
-        gs_if!((flaky()) {});
     }
 
     fn mix(x: u32) -> u32 {

@@ -22,12 +22,12 @@
 //!   are shared between arguments that optimized code materializes
 //!   separately. Most single faults are still caught, some are not.
 //! * A decision is only as good as its inputs. Keep a reference (PIN,
-//!   MAC, hash) in a [`SecBytes`] and compare with [`SecBytes::eq`] or
-//!   [`SecBytes::eq_bytes`], branch with [`gs_if!`] on
-//!   the [`GsBool`] itself (not on `flag == GsBool::TRUE`, which is a
-//!   plain one-bit comparison again), record the decision in a
-//!   [`FlowSig`] and let the protected action take what it needs from
-//!   the signature with [`FlowSig::unseal`].
+//!   MAC, hash) in a [`SecBytes`], compare with [`SecBytes::eq`] (a
+//!   candidate that your code reads) or [`SecBytes::eq_bytes`] (one
+//!   that arrives in a buffer), branch with [`gs_if!`] on the [`GsBool`]
+//!   itself, record the decision in a [`FlowSig`] and let the protected
+//!   action take what it needs from the signature with
+//!   [`FlowSig::unseal`].
 #![no_std]
 
 #[cfg(test)]
@@ -52,7 +52,7 @@ pub use gsbool::GsBool;
 #[cfg(all(test, feature = "link-handler"))]
 pub(crate) use handler::set_glitch_handler;
 #[cfg(not(feature = "link-handler"))]
-pub use handler::{GlitchHandler, clear_glitch_handler, set_glitch_handler};
+pub use handler::{GlitchHandler, set_glitch_handler};
 pub use handler::{Reason, glitch_trigger};
 pub use secbytes::SecBytes;
 pub use secenum::{SecEnum, SecState};

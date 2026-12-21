@@ -1154,7 +1154,6 @@ fn json_image(out: &mut String, arch: Arch, image: &ImageCost) {
     let role = match image.role {
         Role::Unprotected => "unprotected",
         Role::Protected => "protected",
-        Role::Probe => "probe",
     };
     out.push_str(&format!("{pad}{{\n"));
     out.push_str(&format!(

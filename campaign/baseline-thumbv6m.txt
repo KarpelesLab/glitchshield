@@ -7,8 +7,8 @@
 # The goal is to bring every line to 0.
 # Measured with rustc 1.100.0 (0ef1bc386 2026-11-09) for thumbv6m-none-eabi.
 
-pin_protected_basic 0 = 20
-pin_protected_basic 1 = 10
+pin_protected_basic 0 = 13
+pin_protected_basic 1 = 9
 pin_protected_basic 2 = 8
 pin_protected_basic 3 = 8
 pin_protected_basic s = 14
@@ -25,7 +25,7 @@ pin_protected z = 0
 pin_protected 3+lto = 0
 pin_protected s+lto = 0
 
-retry_protected 0 = 18
+retry_protected 0 = 20
 retry_protected 1 = 1
 retry_protected 2 = 1
 retry_protected 3 = 0
@@ -34,7 +34,7 @@ retry_protected z = 0
 retry_protected 3+lto = 0
 retry_protected s+lto = 0
 
-fsm_protected 0 = 19
+fsm_protected 0 = 23
 fsm_protected 1 = 0
 fsm_protected 2 = 0
 fsm_protected 3 = 0
