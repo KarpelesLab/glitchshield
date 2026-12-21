@@ -69,10 +69,10 @@ and test on your own hardware.
 |---|---|
 | [`GsBool`] | a decision as a 32-bit word: a few flipped bits give an invalid value, not the opposite answer |
 | [`SecU32`], [`SecU64`], [`SecUsize`] | counters, lengths, bounds stored as `value ‖ !value`, with comparisons that return a [`GsBool`] |
-| [`SecBytes`] | a stored reference (PIN, MAC, hash) and its comparison; erased or displaced memory does not match |
+| [`SecBytes`] | a stored reference (PIN, MAC, hash), a candidate read from outside, and their comparison; erased or displaced memory does not match |
 | [`gs_enum!`] + [`SecState`] | states with distant encodings and checked transitions |
 | [`FlowSig`] | recording the steps and decisions of an operation, and giving the sensitive action a word it can only compute if they all happened |
-| [`gs_if!`] | a branch on a [`GsBool`] that is checked on both sides |
+| [`gs_if!`] | a branch on a [`GsBool`] (never a `bool`) that is checked on both sides |
 | [`StepCounter`], [`counted_fold`] | loops that must run all their rounds |
 | [`ct::eq`], [`ct::select_bytes`], [`ct::cond_copy`] | constant-time compare and select on byte strings |
 | [`consts`] | 32 constants at Hamming distance ≥ 8 for identifiers |
@@ -136,13 +136,15 @@ check:
 The protection only holds while values stay hardened. Each of these
 leaves it and is a single point of failure again:
 
-* `GsBool == GsBool` is a plain comparison, and [`GsBool::is_true`]
-  returns a plain `bool`: branch with [`gs_if!`] on the [`GsBool`] itself;
+* `GsBool == GsBool` is a plain comparison giving a plain `bool`, for
+  tests and logs only: branch with [`gs_if!`], which takes the [`GsBool`]
+  itself and nothing else;
 * `get()` on a secure value returns a plain integer: compare with `eq` /
   `lt` / `le` / `in_range`, which return a [`GsBool`];
 * a candidate in a plain buffer is unprotected until it is compared: where
-  you can, build it with [`SecBytes::from_fn`] at the place the bytes
-  enter the device.
+  your code reads it from its source, read it with [`SecBytes::from_fn`]
+  and compare with [`SecBytes::eq`]; [`SecBytes::eq_bytes`] is for a
+  candidate that is handed to you in a buffer.
 
 ## How it works
 
@@ -212,7 +214,7 @@ what measured as worth its cost on compiled Rust code.
 * Free functions on `gs_*` types become methods and operators:
   `gs_bool_and(a, b)` is `a & b`, `gs_u32_add(&d, &d, &a)` is `d += &a`.
 * `GS_IF` / `GS_ELSE` / `GS_ENDIF` become the [`gs_if!`] macro, which is
-  an expression and takes a `GsBool`.
+  an expression, takes a `GsBool` only and evaluates it once.
 * The flow signature is a value you own ([`FlowSig`]) instead of global
   state, and it also carries decisions ([`FlowSig::grant`]) and releases
   the word a sensitive action needs ([`FlowSig::unseal`]).
@@ -222,11 +224,13 @@ what measured as worth its cost on compiled Rust code.
 * One reason code is added to upstream's nine: [`Reason::State`].
 * **Not ported, or removed after measurement:** the call stack with
   function IDs and armed tokens, the secure switch, the jitter generator,
-  8- and 16-bit secure values, and binary arithmetic on secure values
-  (only the assigning forms remain). In the campaign the call stack
-  closed nothing on the PIN and retry scenarios while taking more than
-  half of their run time; the numbers are in `campaign/README.md`. If
-  you need them, use the C library or version 0.1 of this crate.
+  8- and 16-bit secure values, binary arithmetic on secure values (only
+  the assigning forms remain), the branch on a plain `bool`, the decoding
+  of a `GsBool` to a `bool` and the removal of a registered handler. In
+  the campaign the call stack closed nothing on the PIN and retry
+  scenarios while taking more than half of their run time; the numbers
+  are in `campaign/README.md`. If you need them, use the C library or
+  version 0.1 of this crate.
 * **Added:** ordering comparisons and `in_range`, 64-bit and
   pointer-sized secure values, [`SecBytes`], [`SecState`],
   [`counted_fold`], the byte-string constant-time functions, and a second

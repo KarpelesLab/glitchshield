@@ -79,10 +79,18 @@ const fn check_of(byte: u8) -> u8 {
 /// The comparison is constant-time in the contents; the length is part
 /// of the type.
 ///
-/// A candidate that already sits in a plain buffer is compared with
-/// [`eq_bytes`](Self::eq_bytes). Prefer [`from_fn`](Self::from_fn) at the
-/// place where the bytes enter the device: a plain buffer is unprotected
-/// for as long as it lives.
+/// # `eq` or `eq_bytes`
+///
+/// **Where your code reads the candidate from its source, read it with
+/// [`from_fn`](Self::from_fn) and compare with [`eq`](Self::eq); where it
+/// is handed to you in a buffer, compare with
+/// [`eq_bytes`](Self::eq_bytes).** The difference is the candidate: a
+/// plain buffer is unprotected for as long as it lives, and one faulted
+/// store while it is filled, or one corrupted pointer to it, is compared
+/// honestly. The fault campaign measures both (`campaign/README.md`,
+/// "The candidate of a comparison"): the protected candidate costs about
+/// 2 % of code and time and closes most of the single faults that the
+/// plain buffer lets through.
 pub struct SecBytes<const N: usize> {
     /// The bytes.
     value: [u8; N],
@@ -203,9 +211,10 @@ impl<const N: usize> SecBytes<N> {
         )
     }
 
-    /// [`eq`](Self::eq) with a candidate held in a plain buffer: the
-    /// first pass compares it with the value copy, the second pass (its
-    /// bytes read again) with the check copy. A candidate that is not
+    /// [`eq`](Self::eq) with a candidate that already sits in a plain
+    /// buffer (see the type documentation for the choice): the first pass
+    /// compares it with the value copy, the second pass (its bytes read
+    /// again) with the check copy. A candidate that is not
     /// `N` bytes long is different, whatever it holds: an empty or
     /// truncated slice never compares equal.
     ///
