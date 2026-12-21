@@ -329,12 +329,43 @@ fn cargo() -> Command {
 
 /// Build every firmware binary in one configuration. The ELF files are
 /// parsed right away: the next configuration overwrites them.
+/// Create `<firmware>/gs-root`, the directory of links through which the
+/// firmware depends on the library (see the firmware's `Cargo.toml`).
+///
+/// It is not checked in: a second `Cargo.toml` of the `glitchshield`
+/// package inside the repository confuses tools that scan it for
+/// manifests.
+fn link_library(dir: &Path) -> Result<(), String> {
+    let root = dir.join("gs-root");
+    std::fs::create_dir_all(&root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+    for name in ["Cargo.toml", "README.md", "src"] {
+        let link = root.join(name);
+        if link.symlink_metadata().is_ok() {
+            continue;
+        }
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(Path::new("../../..").join(name), &link);
+        #[cfg(not(unix))]
+        let made: std::io::Result<()> = Err(std::io::Error::other(
+            "symbolic links are needed; run the campaign on a Unix host",
+        ));
+        match made {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("cannot create {}: {e}", link.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn build_firmware(
     dir: &Path,
     config: &Config,
     arch: Arch,
 ) -> Result<BTreeMap<String, Built>, String> {
     let target = arch.target();
+    link_library(dir)?;
     let output = cargo()
         .args(["build", "--release", "--target", target])
         .arg("--message-format=json")

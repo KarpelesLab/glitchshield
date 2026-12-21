@@ -22,6 +22,11 @@ description = "Bare-metal RV32 / ARMv6-M victim firmware for the glitchshield fa
 # files (first build, before the build script has run) around the loop
 # until it fails, depending on the order in which the file system lists
 # the directory.
+#
+# The directory is not checked in (a second manifest of the `glitchshield`
+# package in the repository confuses tools that scan it): the campaign
+# runner creates it before building. To build this crate by hand, run the
+# runner once first.
 glitchshield = { path = "gs-root" }
 
 [lib]
