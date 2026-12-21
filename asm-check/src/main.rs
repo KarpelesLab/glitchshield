@@ -235,6 +235,17 @@ fn evaluate(check: &Check, arch: Arch, m: &Metrics) -> Result<(), String> {
                 ))
             }
         }
+        Check::OneOfConsts(consts) => {
+            if consts.iter().any(|c| m.consts.contains(c)) {
+                Ok(())
+            } else {
+                let list: Vec<String> = consts.iter().map(|c| format!("{c:#010x}")).collect();
+                Err(format!(
+                    "none of these is materialized: {}",
+                    list.join(", ")
+                ))
+            }
+        }
         Check::BranchFree => {
             let branched = m.branched_encodings();
             if branched.is_empty() {

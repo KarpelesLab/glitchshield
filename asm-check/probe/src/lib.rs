@@ -344,31 +344,34 @@ pub extern "C" fn gs_probe_flowsig_unseal(flow: &FlowSig) -> u32 {
 }
 
 // -------------------------------------------------------------- secbytes
+//
+// 32 bytes (a hash, a MAC): long enough that no optimization level
+// unrolls the passes, so that their shape as loops can be checked.
 
 /// Each byte of the source is read twice.
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secbytes_from_fn(out: &mut SecBytes<8>, source: &[u8; 8]) {
+pub extern "C" fn gs_probe_secbytes_from_fn(out: &mut SecBytes<32>, source: &[u8; 32]) {
     *out = SecBytes::from_fn(|i| glitchshield_probe_read(source, i));
 }
 
 /// An opaque byte source.
 #[inline(never)]
-fn glitchshield_probe_read(source: &[u8; 8], index: usize) -> u8 {
-    core::hint::black_box(source[index & 7])
+fn glitchshield_probe_read(source: &[u8; 32], index: usize) -> u8 {
+    core::hint::black_box(source[index & 31])
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secbytes_verify(bytes: &SecBytes<8>) {
+pub extern "C" fn gs_probe_secbytes_verify(bytes: &SecBytes<32>) {
     bytes.verify();
 }
 
 /// Value copies, then check copies: two passes over different memory.
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secbytes_eq(reference: &SecBytes<8>, candidate: &SecBytes<8>) -> u32 {
+pub extern "C" fn gs_probe_secbytes_eq(reference: &SecBytes<32>, candidate: &SecBytes<32>) -> u32 {
     reference.eq(candidate).to_raw()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gs_probe_secbytes_eq_bytes(reference: &SecBytes<8>, candidate: &[u8]) -> u32 {
+pub extern "C" fn gs_probe_secbytes_eq_bytes(reference: &SecBytes<32>, candidate: &[u8]) -> u32 {
     reference.eq_bytes(candidate).to_raw()
 }

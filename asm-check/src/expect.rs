@@ -26,8 +26,8 @@
 //!
 //! * [`Check::Guards`]: the checks of the function were not folded away;
 //! * [`Check::OrderedCompares`]: both domains of an ordering compute it;
-//! * [`Check::Consts`] / [`Check::NeverConsts`]: a domain has (or must
-//!   not have) a constant of its own;
+//! * [`Check::Consts`] / [`Check::OneOfConsts`] / [`Check::NeverConsts`]:
+//!   a domain has (or must not have) a constant of its own;
 //! * [`Check::BranchFree`]: a hardened boolean is computed, not picked by
 //!   a branch. On every row whose function produces one;
 //! * [`Check::NoSelectBranch`]: the masks it is computed from are not
@@ -70,6 +70,10 @@ pub enum Check {
     /// pair or in a literal pool): comparisons in the complement domain
     /// keep their own, inverted, immediates.
     Consts(&'static [u32]),
+    /// At least one of these 32-bit constants is materialized: the
+    /// constants of one tagged accumulator (its start value, the value it
+    /// must reach), of which the optimizer may build one from the other.
+    OneOfConsts(&'static [u32]),
     /// At least this many words are stored to memory (prologue excluded):
     /// values that the source keeps in their own volatile slot.
     Stores(u32),
@@ -139,6 +143,9 @@ pub enum Check {
     /// structural evidence on the generated code, not a timing
     /// measurement, and it does not look at the data-dependent
     /// *addresses* or instructions of variable latency.
+    ///
+    /// `CtLoops(0)` is the second half alone, for a pass whose length is
+    /// a constant of the code and that the optimizer may unroll.
     CtLoops(u32),
     /// **No value is picked by a branch**: no conditional branch over a
     /// few register instructions that fall into its own target, in the
@@ -188,7 +195,7 @@ const fn row(func: &'static str, checks: &'static [Check], note: &'static str) -
 
 use Check::{
     BranchFree, Calls, CondBranches, Consts, CtLoops, Guards, IndirectCalls, Loads,
-    MaxCondBranches, NeverConsts, NoSelectBranch, OrderedCompares, SelfLoops, Stores,
+    MaxCondBranches, NeverConsts, NoSelectBranch, OneOfConsts, OrderedCompares, SelfLoops, Stores,
 };
 
 /// Symbol fragment of `glitchshield::handler::glitch_trigger`.
@@ -201,6 +208,15 @@ const DELTA: u32 = TRUE ^ FALSE;
 /// constant must appear. That no encoding is loaded by a branch arm is
 /// what `BranchFree` checks, on the same rows.
 const DECISION: Check = Consts(&[DELTA]);
+/// Start value of the first accumulator of a byte-string comparison
+/// (`ct::ACC`); the second pass starts from its complement.
+const CT_ACC: u32 = 0xC3A5_6900;
+/// What 32 rounds without a difference make of it ("equal").
+const CT_EQUAL_32: u32 = CT_ACC + 32 * 0x100;
+/// Start value of the accumulator of `SecBytes::verify`.
+const SECBYTES_ACC: u32 = 0x5A3C_9600;
+/// What 32 intact rounds make of it.
+const SECBYTES_INTACT: u32 = SECBYTES_ACC + 32 * 0x100;
 /// Both encodings and both complements: a validity check done in the
 /// value domain and again in the complement domain.
 const BOOL_DUAL: Check = Consts(&[TRUE, FALSE, !TRUE, !FALSE]);
@@ -451,25 +467,49 @@ pub const TABLE: &[Row] = &[
         "verify, the word XORed with one more read of the stored signature",
     ),
     // ---------------------------------------------------------- secbytes
+    //
+    // The probes use 32 bytes. The length is a constant of the code, so
+    // the optimizer may unroll a pass: what says that a pass is there is
+    // the constant of its tagged accumulator, not a loop count.
     row(
         "gs_probe_secbytes_from_fn",
         &[Calls("glitchshield_probe_read", 2)],
-        "",
+        "the source is called from two places: the pass that fills the value copy and the pass that fills the check copy",
     ),
     row(
         "gs_probe_secbytes_verify",
-        &[Guards(1)],
-        "one pass over the pairs, accumulated in a volatile slot",
+        &[
+            Guards(1),
+            OneOfConsts(&[SECBYTES_ACC, SECBYTES_INTACT]),
+            CtLoops(0),
+        ],
+        "one pass over the pairs, accumulated in a tagged word that counts the rounds (its start value, or the value that 32 intact rounds give, is in the code). CtLoops(0): where the pass is a loop, it does not branch on data",
     ),
     row(
         "gs_probe_secbytes_eq",
-        &[Guards(2), DECISION, BranchFree],
-        "",
+        &[
+            Guards(2),
+            OneOfConsts(&[CT_ACC, CT_EQUAL_32]),
+            Consts(&[!CT_ACC]),
+            DECISION,
+            BranchFree,
+            NeverConsts(&[TRUE]),
+            CtLoops(0),
+        ],
+        "the two operands are not the same object; then the two passes of ct::eq, over the value copies and over the check copies: the first has its tagged accumulator (start or expected value), the second starts from the complement. One dual decision",
     ),
     row(
         "gs_probe_secbytes_eq_bytes",
-        &[Guards(1), DECISION, BranchFree],
-        "the candidate is read in place, in both passes",
+        &[
+            Guards(1),
+            OneOfConsts(&[CT_ACC, CT_EQUAL_32]),
+            Consts(&[!CT_ACC]),
+            DECISION,
+            BranchFree,
+            NeverConsts(&[TRUE]),
+            CtLoops(0),
+        ],
+        "as eq; the candidate is read in place, in both passes",
     ),
     // ----------------------------------------------------------- handler
     Row {
@@ -514,6 +554,8 @@ pub const UNPROBED: &[(&str, &str)] = &[
         "SecU32::from, probed as gs_probe_secu32_set",
     ),
     ("secval::new", "const constructor"),
+    ("secbytes::new", "const constructor"),
+    ("secbytes::len", "the constant `N`"),
     (
         "handler::new",
         "constructors of the private handler storage",
