@@ -1195,11 +1195,11 @@ other reuse the same stack), and the time column is.
   documented instruction timings at zero wait states: no flash wait
   states, no bus contention, no interrupt; a Cortex-M0+ (shorter
   pipeline, cheaper branches) or a core with the small multiplier
-  differs. The table was written from the manual's figures and the `pop`
-  with `pc` line is read as counting `pc` among the N registers, the
-  costlier of the two possible readings (one cycle per function return).
-  It has not been compared with a cycle-accurate model or with silicon. There is no
-  cycle figure for RV32.
+  differs. Every weight was checked against the manual (ARM DDI 0432C,
+  section 3.3, table 3-1); for `pop` with `pc` its footnote says that N
+  is "the number of elements in the stack-pop list including PC". The
+  figures have not been compared with a cycle-accurate model or with
+  silicon. There is no cycle figure for RV32.
 * **One compiler version** (rustc 1.100.0). Sizes, stack frames and
   instruction counts are code-generation results: another version moves
   them, which is why the baseline records the version and the runner

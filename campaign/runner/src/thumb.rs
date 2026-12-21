@@ -423,11 +423,15 @@ pub fn disasm(raw: u32, pc: u32) -> String {
 ///   cost report counts the multiplications so that it can be added);
 /// * every load and store of one register: 2;
 /// * `push`, `stm`, `ldm`, `pop` without `pc`: 1 + N registers;
-/// * `pop` with `pc`: 4 + N, where N counts `pc` too;
+/// * `pop` with `pc`: 4 + N, where N counts `pc` too (footnote c of the
+///   table: "the number of elements in the stack-pop list including PC");
 /// * `b<cond>`: 3 taken, 1 not taken; `b`, `bx`, `blx`: 3; `bl`: 4;
 /// * `mrs`, `msr`, `dsb`, `dmb`, `isb`: 4; `wfe`, `wfi`: 2 (plus the wait);
-/// * `svc`, `bkpt`, `udf`: 0 here. The manual gives no figure (they
-///   raise an exception), and they end the simulated run.
+/// * `svc`, `bkpt`, `udf`: 0 here. The manual gives no figure for the
+///   first two ("depends on core and debug configuration") and does not
+///   list the third; they end the simulated run.
+///
+/// Checked line by line against the table of the manual.
 pub fn cycles_m0(i: &TInsn, taken: bool) -> u32 {
     use TOp::*;
     let registers = i.imm.count_ones();
